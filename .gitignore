@@ -1,0 +1,38 @@
+# --- personal: your game folder and library folder ---
+settings.json
+settings*.json
+cache.json
+Mod_Library/
+
+# --- mod files never belong in this repo ---
+*.pak
+*.bank
+*.utoc
+*.ucas
+*.sig
+*.zip
+*.7z
+*.rar
+
+# --- exe packaging output (the exe is published on the Releases page, not in the repo) ---
+dist/
+dist_new/
+build_exe_work/
+*.spec
+*.exe
+# what a self-update leaves next to the exe for a moment
+*.exe.old
+*.exe.new
+
+# --- the tests (kept local) ---
+test/
+
+# --- logs, caches, editor files ---
+*.log
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+desktop.ini
