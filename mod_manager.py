@@ -34,9 +34,10 @@ def human(n):
 # colours of the two looks (the widgets themselves are the same in both)
 THEMES = {
     "light": dict(bg="#eeedf5", panel="#f6f5fa", field="#ffffff", fg="#1c1b29", dim="#5f5c75", red="#c62828", green="#1b7a2f", orange="#b25c00", grey="#8c8aa0",
-                  accent="#5a4bc4", box="#7a7791", tick="#ffffff", button="#dddbea", hover="#cdc9ea", border="#b3b0c8", sel="#5a4bc4", selfg="#ffffff"),
-    "dark": dict(bg="#1c1b29", panel="#242335", field="#2b2a3e", fg="#e8e6f2", dim="#a3a0ba", red="#ff7b72", green="#6fd68a", orange="#f0a653", grey="#807d96",
-                 accent="#a99bea", box="#8a87a3", tick="#1c1b29", button="#35334b", hover="#45425f", border="#4a4864", sel="#4b3fa3", selfg="#ffffff"),
+                  accent="#5a4bc4", box="#7a7791", tick="#ffffff", button="#dddbea", hover="#cdc9ea", border="#b3b0c8", sel="#5a4bc4", selfg="#ffffff", thumb="#dddbea", thumbhi="#cdc9ea", heading="#dddbea"),
+    # the neutral greys and the blue of the Rivals 2 Graphic Generator
+    "dark": dict(bg="#1c1c1c", panel="#2b2b2b", field="#3b3b3b", fg="#ffffff", dim="#a6a6a6", red="#ff8a82", green="#6fd68a", orange="#f0a653", grey="#999999",
+                 accent="#2d8cff", box="#7a7a7a", tick="#ffffff", button="#3b3b3b", hover="#474747", border="#4a4a4a", sel="#0078d4", selfg="#ffffff", thumb="#4a4a4a", thumbhi="#5a5a5a", heading="#2b2b2b"),
 }
 
 def system_theme():
@@ -102,11 +103,11 @@ class App:
         s.map("TRadiobutton", background=[("active", c["bg"])], indicatorbackground=[("pressed", c["hover"]), ("active", c["field"])])
         s.configure("Treeview", background=c["field"], fieldbackground=c["field"], foreground=c["fg"], darkcolor=c["field"], lightcolor=c["field"])
         s.map("Treeview", background=[("selected", c["sel"])], foreground=[("selected", c["selfg"])])
-        s.configure("Treeview.Heading", background=c["button"], foreground=c["fg"], darkcolor=c["button"], lightcolor=c["button"], relief="flat", padding=(4, 3)); s.map("Treeview.Heading", background=[("active", c["hover"])])
+        s.configure("Treeview.Heading", background=c["heading"], foreground=c["fg"], darkcolor=c["heading"], lightcolor=c["heading"], relief="flat", padding=(4, 3)); s.map("Treeview.Heading", background=[("active", c["hover"])])
         s.configure("TNotebook", background=c["bg"], darkcolor=c["bg"], lightcolor=c["bg"], tabmargins=(2, 4, 2, 0))
         s.configure("TNotebook.Tab", background=c["bg"], foreground=c["dim"], darkcolor=c["bg"], lightcolor=c["bg"], padding=(8, 4))
         s.map("TNotebook.Tab", background=[("selected", c["panel"]), ("active", c["button"])], foreground=[("selected", c["fg"])], lightcolor=[("selected", c["panel"])], darkcolor=[("selected", c["panel"])])
-        s.configure("TScrollbar", background=c["button"], troughcolor=c["panel"], darkcolor=c["button"], lightcolor=c["button"], bordercolor=c["panel"]); s.map("TScrollbar", background=[("disabled", c["panel"]), ("active", c["hover"])])
+        s.configure("TScrollbar", background=c["thumb"], troughcolor=c["panel"], darkcolor=c["thumb"], lightcolor=c["thumb"], bordercolor=c["panel"]); s.map("TScrollbar", background=[("disabled", c["panel"]), ("active", c["thumbhi"])])
         s.configure("Horizontal.TProgressbar", background=c["accent"], darkcolor=c["accent"], lightcolor=c["accent"], troughcolor=c["panel"], bordercolor=c["border"])
         s.configure("Sash", sashthickness=6)
         s.configure("Treeview", rowheight=22); s.configure("Dim.TLabel", foreground=c["dim"]); s.configure("Warn.TLabel", foreground=c["red"], font=("Segoe UI", 9, "bold"))
