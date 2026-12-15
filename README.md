@@ -7,6 +7,7 @@ Keeps your Rivals 2 mods in one **library folder** and lets you choose which of 
 - stops you from applying a selection in which ticked mods **conflict** (they change the same game files, or install a file under the same name)
 - the **In the game** tab shows every mod file the game holds now, which library mod it is, and lets you copy unknown ones into the library or remove them
 - **presets**: named sets of mods you can switch between
+- downloads mods from [GameBanana](https://gamebanana.com/games/21287): paste the link of a mod's page and it lands in the library
 - handles music mods built with the [Rivals 2 Stage Music Tool](https://github.com/Watherum/Rivals-2-Stage-Music-Tool) (one pak + two sound bank files) as one mod
 
 ## Using it
@@ -17,10 +18,24 @@ Keeps your Rivals 2 mods in one **library folder** and lets you choose which of 
 3. **Mod library folder**: on the first start a folder named `Mod_Library` is created next to the program and used.
    *Browse...* picks another folder (anywhere outside the game); typing a path that does not exist offers to create it. Put mods in it with *Add mods...*, which asks what you are adding and copies it into the library
    (the originals stay where they are): pak files, a folder of mods (or a `.zip` / `.7z` / `.rar` file, which is unpacked into a folder), or a music build made by the Rivals 2 Stage Music Tool
-   (its folder, or a `.zip` / `.7z` / `.rar` file of it), which you give a name (its folder in the library; a compressed file's own name is filled in). Copying files there yourself and pressing Refresh works too.
+   (its folder, or a `.zip` / `.7z` / `.rar` file of it), which you give a name (its folder in the library; a compressed file's own name is filled in), or a mod from GameBanana (see below).
+   Copying files there yourself and pressing Refresh works too.
 4. Tick mods, press **Apply changes**. Close the game first.
 
 Unticked mods are removed from the game only; they stay in the library.
+
+### Mods from GameBanana
+
+In *Add mods...* choose **From GameBanana** and paste the address of a Rivals of Aether II mod's page, for example `https://gamebanana.com/mods/752912`
+(a GameBanana link you have just copied is pasted for you). The mod is looked up: its name, maker and files are shown. When it has several files
+(versions or variants) the newest is ticked; tick the ones you want. Press *Add to library*: the files are downloaded, checked against the size and
+checksum GameBanana lists for them, and unpacked into a library folder named after the mod (one sub-folder per file when you take several).
+Then tick the mods and press Apply changes as usual.
+
+- Only mods for Rivals of Aether II are accepted, and only files GameBanana's virus check passed. Downloads come from gamebanana.com and nowhere else.
+- Palette codes (`.json` files for the game's palette editor) are listed but cannot be added: they are not mods.
+- Each downloaded mod's folder gets a `GameBanana page.url` shortcut that opens the mod's page; the manager uses it to tell you when a mod is already in your library.
+- A link to a single download (`gamebanana.com/dl/...`) is not enough: paste the mod page's address.
 
 ### Renaming and deleting
 
@@ -33,11 +48,32 @@ Unticked mods are removed from the game only; they stay in the library.
 
 | In the library | Shown as |
 | --- | --- |
+| a `.bank` file named like one of the game's own sound banks (e.g. `LoxodontVO.assets.bank`) | replaces that bank where the game keeps it (see *Mods that replace game sounds*); in a folder with one pak, one mod together with that pak |
 | a `.pak` file (with its `.utoc` / `.ucas` / `.sig`, if any) | one mod, installed to `Rivals2/Content/Paks/Mods` |
 | a folder with a `Rivals2/Content/...` layout (a mod pack) | one mod per pak, each installed to the place the layout says |
 | a pak with sound assets + `.bank` files in the same package | one mod (pak to `Paks/Mods`, banks to `Rivals2/Content/FMOD/Desktop`) |
+| a pak + `.bank` files in a `2217000/<item>/FMODBuild` folder (stage mods that add a stage without replacing one) | one mod (pak to `Paks/Mods`, banks to that Steam Workshop item's folder, `steamapps/workshop/content/2217000/<item>/FMODBuild`) |
 
 The folder a mod lies in is its group in the list.
+
+### Mods that replace game sounds
+
+Some sound mods are a new copy of one of the game's own sound banks, for example `LoxodontVO.assets.bank` for new Loxodont voice lines. The manager puts it where the
+game keeps that bank (`FMOD/Desktop/Character/Loxodont/...`). Before it replaces the game's copy, it saves it in the folder `original_files` next to the program
+(the same sub-folders as in the game), and puts it back when you untick the mod, remove it on the In the game tab, or delete it from the library.
+
+- A game update or Steam's *Verify integrity of game files* brings back the game's copy: the mod then shows as not in the game, and Apply puts it in again
+  (saving the new original first).
+- If no saved copy exists when a bank must be put back, nothing is removed and the manager tells you to use *Verify integrity of game files* in Steam.
+- A bank named like no bank the game has (often a mod made for an older version of the game) is installed to `FMOD/Desktop`, and its details warn that it may do nothing.
+
+### Stage mods with Workshop sound banks
+
+Some stage mods add a new stage instead of replacing one. Their music is in sound bank files that the game loads from a Steam Workshop item's folder
+(usually item 3849811665, "Stage Music or Sound Workshop Dummy") when you open its Workshop menu. The manager installs the pak to `Paks/Mods` and the banks to
+that item's `FMODBuild` folder, and shows them there on the In the game tab. It never makes the item's folder itself: subscribe to the item in Steam first
+(the mod's details say so when you are not). These mods may also need launch options in Steam (see the mod's own instructions); the manager does not set those.
+Only the banks a library mod installs are looked at in Workshop folders; the files of your other Workshop items are never listed or touched.
 
 ### Music mods from the Stage Music Tool
 
@@ -56,7 +92,8 @@ Changes cannot be applied while the selection holds a conflict: untick one mod o
 
 ### Safety
 
-- The game's own files are never touched: a library file that would replace one is marked *Not supported*.
+- The game's own files are never touched, except the sound banks that a ticked mod replaces: their originals are saved in `original_files` first and put back
+  when the mod is unticked. Any other library file that would replace a game file (a pak) is marked *Not supported*.
 - Nothing is recorded about what was installed. The game folder is compared with the library by content each time, so changes made
   by hand or by other programs show up correctly.
 - When Apply replaces or removes a game file that the library has no identical copy of, that file is first saved to
@@ -91,6 +128,7 @@ pre-release), the release needs an `.exe` attached, and the repository has to be
 | `mod_manager.py` | the window |
 | `modlib.py` | everything else: finding the game, reading the library and the game folder, conflicts, install plan, presets, adding / renaming / deleting in the library |
 | `pakreader.py` | reads the file list of an Unreal `.pak` (versions 3 to 12, index only) |
+| `gamebanana.py` | Add from GameBanana: reads a mod's page through GameBanana's public API, downloads and checks its files, unpacks them into the library |
 | `updater.py` | self-update: reads the newest GitHub release, downloads and checks its exe, swaps it in |
 | `build_exe.py` | builds `dist/Rivals 2 Mod Manager.exe` (PyInstaller) |
 | `make_logo.py` | makes `logo.png` (top of the window) and `icon.ico` from a logo picture (needs Pillow) |

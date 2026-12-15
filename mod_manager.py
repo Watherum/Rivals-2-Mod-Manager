@@ -3,7 +3,7 @@
 import os, sys, time, queue, threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
-import modlib as L, updater as U
+import modlib as L, updater as U, gamebanana as GB
 
 VERSION = "1.0.0"                         # raise this before every release; the release's tag on GitHub must be the same number (v1.0.0)
 TITLE = "Rivals 2 Mod Manager Powered by Watherum"
@@ -16,7 +16,8 @@ HELP = """Getting started
    typing a new path creates it). Everything you put in it is offered here: .pak mods, whole mod packs
    (folders with a Rivals2\\Content\\... layout) and music mods built with the Rivals 2 Stage Music Tool.
    Add mods... copies them in: pak files, a folder of mods, or a music build (the folder its
-   "Build to folder..." made, or a compressed file of it), which you give a name.
+   "Build to folder..." made, or a compressed file of it), which you give a name. It also downloads
+   mods from GameBanana: paste the link of the mod's page.
    Rename folder... renames the folder picked in the list. Delete mods... starts delete mode:
    tick the mods to delete from the library, then press Delete selected.
 
@@ -110,7 +111,7 @@ class App:
         s.configure("TScrollbar", background=c["thumb"], troughcolor=c["panel"], darkcolor=c["thumb"], lightcolor=c["thumb"], bordercolor=c["panel"]); s.map("TScrollbar", background=[("disabled", c["panel"]), ("active", c["thumbhi"])])
         s.configure("Horizontal.TProgressbar", background=c["accent"], darkcolor=c["accent"], lightcolor=c["accent"], troughcolor=c["panel"], bordercolor=c["border"])
         s.configure("Sash", sashthickness=6)
-        s.configure("Treeview", rowheight=22); s.configure("Dim.TLabel", foreground=c["dim"]); s.configure("Warn.TLabel", foreground=c["red"], font=("Segoe UI", 9, "bold"))
+        s.configure("Treeview", rowheight=22); s.configure("Dim.TLabel", foreground=c["dim"]); s.configure("Warn.TLabel", foreground=c["red"], font=("Segoe UI", 9, "bold")); s.configure("Bad.TLabel", foreground=c["red"])
         self.root.configure(bg=c["bg"])
         for t in (self.tree, self.gtree):
             t.tag_configure("clash", foreground=c["red"]); t.tag_configure("add", foreground=c["green"]); t.tag_configure("del", foreground=c["orange"]); t.tag_configure("bad", foreground=c["grey"]); t.tag_configure("unknown", foreground=c["orange"])
@@ -237,7 +238,7 @@ class App:
             stock = L.stock_files(inst or None)
             mods = L.scan_library(lib, stock, prog) if lib else []
             prog("Comparing with the game", 1.0)
-            game = L.scan_game(inst, stock) if inst else []
+            game = L.scan_game(inst, stock, [t for m in mods for _, t in m.files]) if inst else []
             st = L.State(mods, game, self.hashes); self.hashes.save()
             return mods, st
         def done(res):
@@ -317,7 +318,7 @@ class App:
         if self.del_mode:
             n = len(self.marked); self.v_sum.set("Delete mode   |   %d of %d mods selected to delete" % (n, len(self.mods))); self.b_apply.state(["disabled"]); self.b_delete.state(["!disabled"] if n else ["disabled"]); return
         ops = self.state.plan(self.wanted) if self.have_game() else []
-        add = len({o["mod"].id for o in ops if o["op"] == "copy"}); rem = len({o["mod"].id for o in ops if o["op"] == "remove"})
+        add = len({o["mod"].id for o in ops if o["op"] == "copy"}); rem = len({o["mod"].id for o in ops if o["op"] in ("remove", "restore")})
         con = self.state.conflicts(self.wanted); pairs = len({frozenset((a, b)) for a in con for b in con[a]})
         text = "%d of %d mods selected" % (len(self.wanted), len(self.mods))
         if not self.have_game(): text += "   |   Set the Rivals 2 folder to install"
@@ -363,7 +364,18 @@ class App:
             m = self.state.by_id[row]; st = self.state.status[m.id]
             put(m.name + "\n", "h"); put((m.group or "Library folder") + "\n\n", "dim")
             put("In the game: ", "b"); put({L.INSTALLED: "yes", L.NOT: "no", L.PARTLY: "partly (some of its files are missing)", L.DIFFERENT: "no, but another version of its file%s is (tick this mod to replace it, or remove it on the In the game tab)" % ("" if len(m.files) == 1 else "s")}[st] + "\n")
-            if m.music: put("Music / sound mod", "b"); put(" (one music mod at a time: they share the same file names)\n" if any(t.lower().endswith(".bank") for _, t in m.files) else "\n")
+            if m.music: put("Music / sound mod", "b"); put(" (one music mod at a time: they share the same file names)\n" if any(t.lower().startswith(L.BANK_DIR.lower()) for _, t in m.files) else "\n")
+            items = sorted({L.workshop_item(t) for _, t in m.files} - {None}); inst = self.S["install_dir"]
+            for item in items:
+                put("\nIts sound banks go to the folder of Steam Workshop item %s (FMODBuild). The game loads them when you open its Workshop menu.\n" % item, "dim")
+                f = L.item_folder(inst, item) if inst else None
+                if f is None: put("Rivals 2 is not in a Steam library folder, so these sound banks cannot be installed.\n", "red")
+                elif not os.path.isdir(f): put("You are not subscribed to that Workshop item: subscribe to it in Steam (https://steamcommunity.com/sharedfiles/filedetails/?id=%s), then press Apply changes.\n" % item, "red")
+            if m.replaces:
+                put("\nReplaces %s of the game's own sound banks (%s). " % ("one" if len(m.replaces) == 1 else len(m.replaces), ", ".join(os.path.basename(t) for t in m.replaces[:4])), "b")
+                put("Apply saves the game's copy in the folder \"%s\" next to this program first, and puts it back when you untick the mod. A game update can undo the mod: Apply puts it in again.\n" % L.ORIGINALS, "dim")
+            if m.unused:
+                put("\nThe game has no sound bank named %s. It was probably made for an older version of the game, so it may do nothing.\n" % ", ".join(os.path.basename(t) for t in m.unused[:3]), "red")
             if m.error: put("\n" + ("Cannot be installed: " if m.blocked else "Its contents could not be read, so conflicts are unknown: ") + m.error + "\n", "red")
             clashes = self.state.conflicts(self.wanted).get(m.id, {}) if m.id in self.wanted else self.state.would_conflict(m.id, self.wanted)
             if clashes:
@@ -372,7 +384,7 @@ class App:
                     put(self.state.label(k), "red"); put(": " + L.describe(clashes[k]) + "\n")
                 if any(c["assets"] for c in clashes.values()): put("When two mods change the same asset the game uses only one of them, so one mod will look wrong or not show.\n", "dim")
             put("\nFiles it installs\n", "b")
-            for src, t in m.files: put("%s\n" % t.replace("Rivals2/Content/", "")); put("    %s   %s\n" % (human(os.path.getsize(src)) if os.path.exists(src) else "missing", self.state.files[m.id][t].replace("same", "in the game").replace("diff", "the game has another version").replace("missing", "not in the game")), "dim")
+            for src, t in m.files: put("%s/%s\n" % (L.shown_place(t), os.path.basename(t))); put("    %s   %s\n" % (human(os.path.getsize(src)) if os.path.exists(src) else "missing", self.state.files[m.id][t].replace("same", "in the game").replace("diff", "the game has another version").replace("missing", "not in the game")), "dim")
             if m.assets:
                 areas = {}
                 for a, (shown, _) in m.assets.items():
@@ -391,7 +403,7 @@ class App:
             else: mod = "Not in the library" + (" (other version of %s)" % g.other[0].name if g.other else ""); keys = ["game:" + g.rel] + [m.id for m in g.other]
             c = sorted({self.state.label(o).split(" (in the game")[0] for k in keys for o in con.get(k, {})})
             iid = "f%d" % i; self.grow[iid] = g
-            t.insert("", "end", iid=iid, values=(g.name, os.path.dirname(g.rel).replace("Rivals2/Content/", ""), human(g.size), time.strftime("%Y-%m-%d %H:%M", time.localtime(g.mtime)), mod, ", ".join(c)),
+            t.insert("", "end", iid=iid, values=(g.name, L.shown_place(g.rel), human(g.size), time.strftime("%Y-%m-%d %H:%M", time.localtime(g.mtime)), mod, ", ".join(c)),
                      tags=("clash",) if c else ("unknown",) if not g.owners else ())
         n = len(self.state.game); u = len(self.state.unknown)
         self.v_game.set("Set the Rivals 2 folder to see what is installed." if not self.have_game() else "No mod files in the game." if not n else "%d mod file%s in the game%s" % (n, "" if n == 1 else "s", ", %d not in the library" % u if u else ""))
@@ -451,12 +463,14 @@ class App:
         ops = st.plan(self.wanted)
         if not ops: return
         if L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first."); return
-        names = lambda op, f=None: sorted({o["mod"].name for o in ops if o["op"] == op and (f is None or f(o))})
-        add = names("copy"); rem = names("remove"); kept = [o for o in ops if o["keep"] is not None]
+        names = lambda *op: sorted({o["mod"].name for o in ops if o["op"] in op})
+        add = names("copy"); rem = names("remove", "restore"); kept = [o for o in ops if o["keep"] is not None]; orig = [o for o in ops if o.get("original")]
         def lines(l): return "\n".join("    " + n for n in l[:12]) + ("\n    ... and %d more" % (len(l) - 12) if len(l) > 12 else "")
         text = ""
         if add: text += "Install %d mod%s:\n%s\n\n" % (len(add), "" if len(add) == 1 else "s", lines(add))
         if rem: text += "Remove %d mod%s from the game (they stay in the library):\n%s\n\n" % (len(rem), "" if len(rem) == 1 else "s", lines(rem))
+        if orig: text += "%d of the game's own sound bank%s will be replaced. %s saved first in the folder \"%s\" next to this program and put back when you untick the mod.\n\n" % (
+            len(orig), "" if len(orig) == 1 else "s", "It is" if len(orig) == 1 else "They are", L.ORIGINALS)
         if kept: text += "%d game file%s that the library has no copy of will be saved to the library folder \"%s\" before being replaced or removed.\n\n" % (len(kept), "" if len(kept) == 1 else "s", L.KEPT)
         if not messagebox.askyesno(L.APP, text + "Continue?", icon="question"): return
         def done(res):
@@ -510,9 +524,13 @@ class App:
         n = len(mods); names = sorted((self.state.label(m.id) for m in mods), key=str.lower)
         text = "Delete %s from the library?\n\n" % ("this mod" if n == 1 else "these %d mods" % n) + "\n".join("    " + x for x in names[:12]) + ("\n    ... and %d more" % (n - 12) if n > 12 else "")
         text += "\n\nTheir files are moved to the Recycle Bin. A folder that is left without any mod goes with them."
+        if self.have_game() and any(g.stock and g.owners and all(o.id in self.marked for o in g.owners) for g in self.state.game):
+            text += "\n\nThe game's own sound banks that they replace in the game now are put back."
         if not messagebox.askyesno(L.APP, text, icon="warning"): return
         # their files in the game: only those no other library mod (one that stays) also provides
         game = [g for g in self.state.game if g.owners and all(o.id in self.marked for o in g.owners)] if self.have_game() else []
+        own = [g for g in game if g.stock]; game = [g for g in game if not g.stock]       # the game's own files always get their original back
+        if own and L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
         if game:
             k = len({o.id for g in game for o in g.owners})
             if not messagebox.askyesno(L.APP, "%s in the game now.\n\nRemove %s from the game as well?\n\nNo = delete from the library only: the files stay in the game and are listed on the \"In the game\" tab as not in the library."
@@ -520,7 +538,7 @@ class App:
             elif L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
         lib = self.S["library_dir"]; ids = set(self.marked)
         def work(prog):
-            errors = L.remove_game_files(game, lib)[0] if game else []
+            errors = L.remove_game_files(own + game, lib)[0] if own or game else []
             gone, e2 = L.delete_mods(lib, mods, recycle=not os.environ.get("RMM_DATA"), progress=prog)       # the tests delete for real: no Recycle Bin
             return gone, errors + e2
         def done(res):
@@ -608,11 +626,16 @@ class App:
 
     def add(self, paths, music_name=None):
         """copies into the library: files / folders / archives, or (music_name given) one Stage Music Tool build as the folder <music_name>"""
-        def done(res):
-            added, errors = res; msg = ("Copied into the library:\n" + "\n".join("    " + a for a in added[:15]) if added else "Nothing was added.") + ("\n\nSkipped:\n" + "\n".join(errors[:15]) if errors else "")
-            self.refresh(keep=set(self.wanted), then=lambda: (messagebox.showwarning if errors else messagebox.showinfo)(L.APP, msg))
         lib = self.S["library_dir"]
-        self.run((lambda prog: L.add_music_build(lib, paths[0], music_name, prog)) if music_name is not None else (lambda prog: L.add_to_library(lib, paths, prog)), done)
+        self.run((lambda prog: L.add_music_build(lib, paths[0], music_name, prog)) if music_name is not None else (lambda prog: L.add_to_library(lib, paths, prog)), self.added)
+
+    def add_gamebanana(self, info, files, name):
+        """downloads the chosen files of a GameBanana mod (looked up by AddDialog) into the library folder <name>"""
+        lib = self.S["library_dir"]; self.run(lambda prog: GB.add_mod(lib, info, files, name, prog), lambda res: self.added(res, "Downloaded into the library:"))
+
+    def added(self, res, head="Copied into the library:"):
+        added, errors = res; msg = (head + "\n" + "\n".join("    " + a for a in added[:15]) + "\n\nTick its mods and press Apply changes to put them in the game." if added else "Nothing was added.") + ("\n\nSkipped:\n" + "\n".join(errors[:15]) if errors else "")
+        self.refresh(keep=set(self.wanted), then=lambda: (messagebox.showwarning if errors else messagebox.showinfo)(L.APP, msg))
 
     # ------------------------------------------------------------ updates (see updater.py)
     def check_updates(self, manual=True):
@@ -694,28 +717,39 @@ class UpdateDialog:
         self.win.destroy(); self.app.update_dialog = None; self.app.update_answer(self.rel, answer)
 
 class AddDialog:
-    """'Add mods' window: choose what is being added (pak files / a folder of mods / a music build), pick it, and it is copied into the library"""
+    """'Add mods' window: choose what is being added (pak files / a folder of mods / a music build / a mod on GameBanana), pick it, and it is copied into the library"""
     KINDS = (("paks", "Pak files", "One or more .pak mods."),
              ("folder", "A folder of mods", "A folder or a whole mod pack, copied as it is with its sub-folders. A compressed file (.zip, .7z, .rar) is unpacked into a folder."),
-             ("music", "A music build", "A folder built with the Rivals 2 Stage Music Tool (\"Build to folder...\"), or a compressed file (.zip, .7z, .rar) of one."))
+             ("music", "A music build", "A folder built with the Rivals 2 Stage Music Tool (\"Build to folder...\"), or a compressed file (.zip, .7z, .rar) of one."),
+             ("gamebanana", "From GameBanana", "Paste the link of a Rivals of Aether II mod's page on gamebanana.com. Its files are downloaded and unpacked into the library."))
+    NOTES = {"gamebanana": "Downloads come only from gamebanana.com and are checked against the checksum GameBanana lists for them.",
+             None: "Everything is copied into your mod library folder. The originals stay where they are."}
+    HINTS = {"music": "The music build is stored in the library in a folder with this name. A compressed file's own name is filled in for you.",
+             "gamebanana": "The mod is stored in the library in a folder with this name. Its name on GameBanana is filled in for you."}
 
     def __init__(self, app):
         self.app = app; self.paths = []; self.auto_name = ""; w = self.win = tk.Toplevel(app.root); w.title("Add mods to the library"); w.transient(app.root); w.resizable(False, False)
-        f = ttk.Frame(w, padding=16); f.pack(fill="both", expand=True); f.columnconfigure(1, weight=1)
+        self.info = None; self.looking = None; self.add_after = False; self.v_files = {}; self.timer = None; self.closed = False; self.canvas = None
+        f = self.f = ttk.Frame(w, padding=16); f.pack(fill="both", expand=True); f.columnconfigure(1, weight=1)
         ttk.Label(f, text="What are you adding?", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
         self.v_kind = tk.StringVar(value="paks"); r = 1
         for key, title, hint in self.KINDS:
             ttk.Radiobutton(f, text=title, value=key, variable=self.v_kind, command=self.kind_changed).grid(row=r, column=0, columnspan=4, sticky="w", pady=(4, 0))
             ttk.Label(f, text=hint, style="Dim.TLabel").grid(row=r + 1, column=0, columnspan=4, sticky="w", padx=(22, 0)); r += 2
         self.l_src = ttk.Label(f); self.l_src.grid(row=r, column=0, sticky="w", pady=(16, 0))
-        self.v_src = tk.StringVar(); ttk.Entry(f, textvariable=self.v_src, state="readonly", width=52).grid(row=r, column=1, sticky="ew", padx=8, pady=(16, 0))
+        self.v_src = tk.StringVar(); self.e_src = ttk.Entry(f, textvariable=self.v_src, state="readonly", width=52); self.e_src.grid(row=r, column=1, sticky="ew", padx=8, pady=(16, 0))
         self.b_browse = ttk.Button(f, text="Browse...", command=self.browse); self.b_browse.grid(row=r, column=2, pady=(16, 0))
         self.b_zip = ttk.Button(f, text="Compressed file...", command=self.browse_archive); self.b_zip.grid(row=r, column=3, padx=(6, 0), pady=(16, 0))
-        self.l_name = ttk.Label(f, text="Name in the library"); self.l_name.grid(row=r + 1, column=0, sticky="w", pady=(8, 0))
-        self.v_name = tk.StringVar(); self.e_name = ttk.Entry(f, textvariable=self.v_name); self.e_name.grid(row=r + 1, column=1, sticky="ew", padx=8, pady=(8, 0))
-        self.l_hint = ttk.Label(f, text="The music build is stored in the library in a folder with this name. A compressed file's own name is filled in for you.", style="Dim.TLabel"); self.l_hint.grid(row=r + 2, column=1, columnspan=3, sticky="w", padx=8)
-        ttk.Label(f, text="Everything is copied into your mod library folder. The originals stay where they are.", style="Dim.TLabel").grid(row=r + 3, column=0, columnspan=4, sticky="w", pady=(16, 0))
-        b = ttk.Frame(f); b.grid(row=r + 4, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        # GameBanana: the link, and what was found for it
+        self.v_link = tk.StringVar(); self.e_link = ttk.Entry(f, textvariable=self.v_link, width=52); self.e_link.grid(row=r, column=1, sticky="ew", padx=8, pady=(16, 0))
+        self.b_look = ttk.Button(f, text="Look up", command=self.look_up); self.b_look.grid(row=r, column=2, pady=(16, 0))
+        self.v_link.trace_add("write", lambda *_: self.link_changed())
+        self.gb = ttk.Frame(f); self.gb.grid(row=r + 1, column=0, columnspan=4, sticky="ew", pady=(10, 0)); self.gb.columnconfigure(0, weight=1)
+        self.l_name = ttk.Label(f, text="Name in the library"); self.l_name.grid(row=r + 2, column=0, sticky="w", pady=(8, 0))
+        self.v_name = tk.StringVar(); self.e_name = ttk.Entry(f, textvariable=self.v_name); self.e_name.grid(row=r + 2, column=1, sticky="ew", padx=8, pady=(8, 0))
+        self.l_hint = ttk.Label(f, style="Dim.TLabel"); self.l_hint.grid(row=r + 3, column=1, columnspan=3, sticky="w", padx=8)
+        self.l_note = ttk.Label(f, style="Dim.TLabel"); self.l_note.grid(row=r + 4, column=0, columnspan=4, sticky="w", pady=(16, 0))
+        b = ttk.Frame(f); b.grid(row=r + 5, column=0, columnspan=4, sticky="e", pady=(12, 0))
         ttk.Button(b, text="Cancel", command=self.close).pack(side="right"); self.b_ok = ttk.Button(b, text="Add to library", command=self.ok); self.b_ok.pack(side="right", padx=6)
         w.bind("<Escape>", lambda _: self.close()); w.bind("<Return>", lambda _: self.ok()); w.protocol("WM_DELETE_WINDOW", self.close)
         self.kind_changed(); self.colour(); w.update_idletasks()
@@ -727,19 +761,37 @@ class AddDialog:
 
     def colour(self):
         self.win.configure(bg=THEMES[self.app.theme]["bg"]); dark_title_bar(self.win, self.app.theme == "dark")
+        if self.canvas: self.canvas.configure(background=THEMES[self.app.theme]["bg"])
 
     def kind_changed(self):
-        k = self.v_kind.get(); self.paths = []; self.v_src.set(""); self.l_src.configure(text="Files" if k == "paks" else "From")
-        self.b_browse.configure(text="Browse..." if k == "paks" else "Folder..."); self.b_zip.grid() if k != "paks" else self.b_zip.grid_remove()
-        for wd in (self.l_name, self.e_name, self.l_hint): wd.grid() if k == "music" else wd.grid_remove()
+        k = self.v_kind.get(); gb = k == "gamebanana"; self.paths = []; self.v_src.set(""); self.l_src.configure(text="Files" if k == "paks" else "Link" if gb else "From")
+        self.b_browse.configure(text="Browse..." if k == "paks" else "Folder...")
+        for wd in (self.e_src, self.b_browse): wd.grid_remove() if gb else wd.grid()
+        self.b_zip.grid() if k in ("folder", "music") else self.b_zip.grid_remove()
+        for wd in (self.e_link, self.b_look, self.gb): wd.grid() if gb else wd.grid_remove()
+        for wd in (self.l_name, self.e_name, self.l_hint): wd.grid() if k in self.HINTS else wd.grid_remove()
+        self.l_hint.configure(text=self.HINTS.get(k, "")); self.l_note.configure(text=self.NOTES.get(k, self.NOTES[None]))
+        if self.v_name.get().strip() == self.auto_name: self.auto_name = ""; self.v_name.set("")         # a name filled in for the other kind
+        if gb:
+            if not self.v_link.get().strip():       # a GameBanana link the user just copied is pasted for them
+                try: clip = self.win.clipboard_get()
+                except tk.TclError: clip = ""
+                try: ok = GB.mod_id(clip) is not None and "gamebanana" in clip.lower()
+                except ValueError: ok = False
+                if ok: self.v_link.set(clip.strip()); self.look_up(auto=True)
+            if self.info: self.set_name(self.info["name"])
+            self.e_link.focus_set()
+
+    def set_name(self, name):
+        if self.v_name.get().strip() in ("", self.auto_name): self.auto_name = L.clean_name(name); self.v_name.set(self.auto_name)
 
     def set_source(self, paths):
         self.paths = [os.path.normpath(p) for p in paths]
         if not self.paths: self.v_src.set("")
         elif len(self.paths) == 1: self.v_src.set(self.paths[0])
         else: self.v_src.set("%d files: %s" % (len(self.paths), ", ".join(os.path.basename(p) for p in self.paths)))
-        if self.v_kind.get() == "music" and self.paths and self.v_name.get().strip() in ("", self.auto_name):         # the folder's or the compressed file's name, unless the user typed one
-            base = os.path.basename(self.paths[0].rstrip("/\\")); self.auto_name = L.clean_name(os.path.splitext(base)[0] if os.path.isfile(self.paths[0]) else base); self.v_name.set(self.auto_name)
+        if self.v_kind.get() == "music" and self.paths:          # the folder's or the compressed file's name, unless the user typed one
+            base = os.path.basename(self.paths[0].rstrip("/\\")); self.set_name(os.path.splitext(base)[0] if os.path.isfile(self.paths[0]) else base)
 
     def browse(self):
         k = self.v_kind.get()
@@ -752,20 +804,121 @@ class AddDialog:
         p = filedialog.askopenfilename(parent=self.win, title="Choose the compressed file", filetypes=[("Compressed files", "*.zip *.7z *.rar"), ("All files", "*.*")])
         if p: self.set_source([p])
 
+    # ------------------------------------------------------------ GameBanana
+    def link_mod(self):
+        """the mod number in the link field, None when there is none; ValueError for a download link"""
+        return GB.mod_id(self.v_link.get())
+
+    def link_changed(self):
+        """a pasted or typed link is looked up by itself after a moment"""
+        if self.timer: self.win.after_cancel(self.timer)
+        self.timer = self.win.after(600, lambda: self.look_up(auto=True))
+
+    def look_up(self, auto=False):
+        if self.timer:
+            try: self.win.after_cancel(self.timer)
+            except tk.TclError: pass
+            self.timer = None
+        try: mid = self.link_mod()
+        except ValueError as e:
+            self.show(error=str(e))
+            if not auto: messagebox.showinfo(L.APP, str(e), parent=self.win)
+            return
+        if mid is None:
+            self.show(error="Paste the link of the mod's page, for example %s" % GB.EXAMPLE if self.v_link.get().strip() else None)
+            if not auto: messagebox.showinfo(L.APP, "Paste the link of the mod's page on GameBanana first (it looks like %s)." % GB.EXAMPLE, parent=self.win); self.e_link.focus_set()
+            return
+        if self.info and self.info["id"] == mid:
+            if self.add_after: self.add_after = False; self.ok()
+            return
+        if self.looking == mid: return
+        self.looking = mid; self.info = None; self.show(busy=True); text = self.v_link.get(); lib = self.app.S["library_dir"]
+        self.app.background(lambda: GB.look_up(text, lib), lambda res: self.looked(mid, res))
+
+    def looked(self, mid, res):
+        if self.closed: return
+        self.looking = None
+        try: now = self.link_mod()
+        except ValueError: now = None
+        if now != mid: return                                    # the link was changed meanwhile: that one is looked up on its own
+        go = self.add_after; self.add_after = False
+        if isinstance(res, Exception):
+            self.show(error=str(res))
+            if go: messagebox.showerror(L.APP, str(res), parent=self.win)
+            return
+        self.info = res; self.show(); self.set_name(res["name"])
+        if go and sum(f["usable"] for f in res["files"]) == 1: self.ok()     # several files: the user picks first
+
+    def show(self, busy=False, error=None):
+        """fills the area under the link: what GameBanana says about the mod, with a tick box per file"""
+        for c in self.gb.winfo_children(): c.destroy()
+        self.v_files = {}; self.canvas = None; g = self.gb; wrap = 600; self.win.unbind("<MouseWheel>")
+        if busy: ttk.Label(g, text="Looking the mod up on GameBanana...", style="Dim.TLabel").grid(sticky="w"); return
+        if error: ttk.Label(g, text=error, style="Bad.TLabel", wraplength=wrap, justify="left").grid(sticky="w"); return
+        i = self.info
+        if not i: return
+        ttk.Label(g, text=i["name"], font=("Segoe UI", 10, "bold")).grid(sticky="w")
+        ttk.Label(g, text="  ·  ".join(x for x in ("by " + i["author"] if i["author"] else "", i["category"], "version " + i["version"] if i["version"] else "") if x), style="Dim.TLabel").grid(sticky="w")
+        if i["have"]:
+            ttk.Label(g, text="Already in your library: " + ", ".join('"%s"%s' % (d, " (version %s)" % v if v else "") for d, v in i["have"][:3]) + ". Adding it again makes another folder.",
+                      style="Bad.TLabel", wraplength=wrap, justify="left").grid(sticky="w", pady=(4, 0))
+        usable = [x for x in i["files"] if x["usable"]]
+        ttk.Label(g, text="Files to download" + (" (this mod has %d: tick the ones you want)" % len(usable) if len(usable) > 1 else ""), font=("Segoe UI", 9, "bold")).grid(sticky="w", pady=(8, 2))
+        box = ttk.Frame(g); box.grid(sticky="ew"); box.columnconfigure(0, weight=1)          # the files scroll when there are many
+        cv = self.canvas = tk.Canvas(box, highlightthickness=0, borderwidth=0, background=THEMES[self.app.theme]["bg"]); cv.grid(row=0, column=0, sticky="ew")
+        rows = ttk.Frame(cv); cv.create_window(0, 0, window=rows, anchor="nw")
+        for x in i["files"][:40]:
+            v = self.v_files[x["id"]] = tk.BooleanVar(value=x["usable"] and x is usable[0])          # the newest file is ticked
+            when = time.strftime("%Y-%m-%d", time.localtime(x["date"])) if x["date"] else ""
+            cb = ttk.Checkbutton(rows, text="%s   (%s%s)" % (x["name"], human(x["size"]), ", " + when if when else ""), variable=v); cb.grid(sticky="w", pady=(2, 0))
+            if not x["usable"]: cb.state(["disabled"])
+            about = x["why"] if not x["usable"] else " · ".join(s for s in ("version " + x["version"] if x["version"] else "", x["description"]) if s)
+            if about: ttk.Label(rows, text=about[:300], style="Dim.TLabel", wraplength=wrap - 40, justify="left").grid(sticky="w", padx=(24, 0))
+        if len(i["files"]) > 40: ttk.Label(rows, text="... and %d more: see the mod's page" % (len(i["files"]) - 40), style="Dim.TLabel").grid(sticky="w")
+        rows.update_idletasks(); high = rows.winfo_reqheight(); cv.configure(width=max(wrap, rows.winfo_reqwidth()), height=min(high, 210), scrollregion=(0, 0, rows.winfo_reqwidth(), high))
+        if high > 210:
+            sb = ttk.Scrollbar(box, command=cv.yview); cv.configure(yscrollcommand=sb.set); sb.grid(row=0, column=1, sticky="ns")
+            self.win.bind("<MouseWheel>", lambda e: cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+
+    # ------------------------------------------------------------
     def ok(self):
         k = self.v_kind.get(); lib = self.app.S["library_dir"]
+        if k == "gamebanana": self.ok_gamebanana(); return
         if not self.paths:
             messagebox.showinfo(L.APP, {"paks": "Press Browse and choose the pak files first.", "folder": "Choose a folder or a compressed file first.", "music": "Choose the music build's folder or compressed file first."}[k], parent=self.win); return
         if k != "paks" and os.path.isfile(self.paths[0]) and not self.paths[0].lower().endswith(L.ARCHIVES):
             messagebox.showinfo(L.APP, "That is not a .zip, .7z or .rar file." + (" Single pak files are added with \"Pak files\"." if k == "folder" else ""), parent=self.win); return
         name = None
         if k == "music":
-            name = L.clean_name(self.v_name.get())
-            if not name: messagebox.showinfo(L.APP, "Give the music build a name: it becomes its folder in the library.", parent=self.win); self.e_name.focus_set(); return
-            if os.path.exists(os.path.join(lib, name)): messagebox.showinfo(L.APP, 'The library already has a folder named "%s". Choose another name.' % name, parent=self.win); self.e_name.focus_set(); return
+            name = self.checked_name()
+            if not name: return
         paths = self.paths; self.close(); self.app.add(paths, name)
 
+    def checked_name(self):
+        """the name typed for the library folder, or None (after telling the user) when it is empty or taken"""
+        name = L.clean_name(self.v_name.get()); what = "music build" if self.v_kind.get() == "music" else "mod"
+        if not name: messagebox.showinfo(L.APP, "Give the %s a name: it becomes its folder in the library." % what, parent=self.win); self.e_name.focus_set(); return None
+        if os.path.exists(os.path.join(self.app.S["library_dir"], name)):
+            messagebox.showinfo(L.APP, 'The library already has a folder named "%s". Choose another name.' % name, parent=self.win); self.e_name.focus_set(); return None
+        return name
+
+    def ok_gamebanana(self):
+        try: mid = self.link_mod()
+        except ValueError as e: messagebox.showinfo(L.APP, str(e), parent=self.win); return
+        if mid is None or not self.info or self.info["id"] != mid:      # not looked up yet: look up, then carry on (unless there is a choice to make)
+            if mid is not None: self.add_after = True
+            self.look_up(); return
+        files = [x for x in self.info["files"] if x["usable"] and self.v_files.get(x["id"]) and self.v_files[x["id"]].get()]
+        if not files: messagebox.showinfo(L.APP, "Tick the files to download first.", parent=self.win); return
+        name = self.checked_name()
+        if not name: return
+        info = self.info; self.close(); self.app.add_gamebanana(info, files, name)
+
     def close(self):
+        self.closed = True
+        if self.timer:
+            try: self.win.after_cancel(self.timer)
+            except tk.TclError: pass
         try: self.win.grab_release()
         except tk.TclError: pass
         self.win.destroy(); self.app.add_dialog = None
@@ -775,7 +928,7 @@ def main():
     try: root.iconbitmap(default=os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "icon.ico"))
     except Exception: pass
     root.app = App(root)
-    if "--shot" in sys.argv:                 # picture of the window for the README / tests:  --shot out.png [--tab 1] [--theme dark] [--add paks|folder|music] [--delete] [--update]
+    if "--shot" in sys.argv:                 # picture of the window for the README / tests:  --shot out.png [--tab 1] [--theme dark] [--add paks|folder|music|gamebanana [--link <mod link>]] [--delete] [--update]
         from PIL import ImageGrab
         def shot():
             if "--theme" in sys.argv: root.app.theme = sys.argv[sys.argv.index("--theme") + 1]; root.app.v_dark.set(root.app.theme == "dark"); root.app.apply_theme()      # not saved
@@ -790,7 +943,8 @@ def main():
             root.attributes("-topmost", True); root.update()
             if "--add" in sys.argv:
                 d = root.app.open_add(); d.win.update(); d.v_kind.set(sys.argv[sys.argv.index("--add") + 1]); d.kind_changed(); d.win.attributes("-topmost", True); d.win.update()
-            root.after(400, grab)
+                if "--link" in sys.argv: d.v_link.set(sys.argv[sys.argv.index("--link") + 1]); d.look_up(); root.after(1800, lambda: (d.win.update(), d.win.attributes("-topmost", True)))
+            root.after(4000 if "--link" in sys.argv else 400, grab)
         def grab():
             x, y = root.winfo_rootx(), root.winfo_rooty(); ImageGrab.grab((x, y, x + root.winfo_width(), y + root.winfo_height())).save(sys.argv[sys.argv.index("--shot") + 1]); root.destroy()
         root.after(2500, shot)

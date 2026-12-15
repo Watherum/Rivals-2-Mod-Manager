@@ -17,6 +17,11 @@ META = ".modmanager"                    # inside the library: presets
 KEPT = "Kept from game"                 # inside the library: game files the manager replaced or removed that the library had no copy of
 FROM_GAME = "From game"                 # inside the library: files copied from the game on request
 GAME_EXE = "Rivals2-Win64-Shipping.exe"
+# Stage mods made the "add content without replacing anything" way ship their sound banks for a Steam Workshop item's FMODBuild folder
+# (<steamapps>/workshop/content/2217000/<item>/FMODBuild): the game loads them from there when its Workshop menu is opened.
+# In the library they lie under "[2217000/]<item>/FMODBuild/"; their install target starts with WORKSHOP (a path from the folder above steamapps).
+WORKSHOP = "steamapps/workshop/content/2217000/"
+_WS = re.compile(r"(^|/)((?:steamapps/workshop/content/)?(?:2217000/)?(\d{6,})/FMODBuild/[^/]+\.bank)$", re.I)
 INSTALLED, NOT, PARTLY, DIFFERENT = "installed", "not installed", "partly installed", "other version in game"
 
 # ---------------------------------------------------------------- folders
@@ -28,10 +33,21 @@ def data_dir():
     else: d = os.path.dirname(os.path.abspath(__file__))
     os.makedirs(d, exist_ok=True); return d
 
+def _home():
+    """the program's own folder: next to the exe (next to the script when run from source)"""
+    return os.environ.get("RMM_DATA") or os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+
 def default_library():
     """the library folder a fresh start uses: "Mod_Library" next to the exe (next to the script when run from source)"""
-    base = os.environ.get("RMM_DATA") or os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
-    return os.path.join(base, "Mod_Library")
+    return os.path.join(_home(), "Mod_Library")
+
+ORIGINALS = "original_files"
+def originals_dir():
+    """where the game's own files are saved before a mod replaces them (same paths as in the game), to be put back when the mod is unticked"""
+    return os.path.join(_home(), ORIGINALS)
+
+def original_copy(target):
+    return os.path.join(originals_dir(), *target.split("/"))
 
 def find_install():
     """the Rivals 2 folder, from the Steam libraries (None if not found)"""
@@ -149,28 +165,44 @@ class Mod:
     """one entry of the library.  files = [(file in the library, where it goes under the game folder)]"""
     def __init__(self, mid, name, group):
         self.id = mid; self.name = name; self.group = group; self.files = []; self.assets = {}; self.error = None; self.loose = False; self.blocked = False
+        self.replaces = []; self.unused = []      # targets that are game sound banks it replaces; bare banks no game bank is named like (made for an older game?)
     @property
     def size(self): return sum(os.path.getsize(s) for s, _ in self.files if os.path.exists(s))
     @property
     def music(self): return any(t.lower().endswith(".bank") for _, t in self.files) or any("/fmod/" in a for a in self.assets)
     def __repr__(self): return "<Mod %s>" % self.id
 
+def _workshop(rel):
+    """the Steam Workshop install target of a library file laid out for an item's FMODBuild folder, else None"""
+    m = _WS.search(rel)
+    return WORKSHOP + m.group(3) + "/FMODBuild/" + os.path.basename(rel) if m and m.group(3) != "2217000" else None
+
 def _split(rel):
     """(package folder, path from Rivals2/ or None) of a library file given by its path inside the library"""
     m = re.search(r"(^|/)(Rivals2/Content/.+)$", rel, re.I)
     if m: return rel[:m.start()].strip("/"), m.group(2)
+    m = _WS.search(rel)
+    if m and m.group(3) != "2217000": return rel[:m.start(2)].strip("/"), None      # the workshop folders belong to the package they lie in
     return os.path.dirname(rel).replace("\\", "/"), None
 
 def _target(rel):
-    """where a library file is installed, as a path under the game folder"""
+    """where a library file is installed, as a path under the game folder (or, for a Workshop item's bank, WORKSHOP + ...)"""
+    ws = _workshop(rel)
+    if ws: return ws
     _, inner = _split(rel); name = os.path.basename(rel); bank = name.lower().endswith(".bank")
     want = (BANK_DIR if bank else PAK_DIR).lower() + "/"
     if inner and inner.lower().startswith(want) and ".." not in inner.split("/"): return inner
     return (BANK_DIR if bank else MODS_DIR) + "/" + name
 
 def scan_library(lib, stock=None, progress=None):
-    """all mods of the library folder, sorted by package and name"""
-    lib = os.path.abspath(lib); paks = []; banks = {}; parts = {}
+    """all mods of the library folder, sorted by package and name. A sound bank named like one of the game's own replaces that one
+       (where the game keeps it): Apply saves the game's copy in original_files first and puts it back when the mod is unticked"""
+    lib = os.path.abspath(lib); paks = []; banks = {}; parts = {}; stock = Stock() if stock is None else stock
+    def tgt(p):
+        t = _target(p); name = os.path.basename(t)
+        if name.lower().endswith(".bank") and t not in stock and t.lower() == (BANK_DIR + "/" + name).lower() and name.lower() in stock.banks:
+            return stock.banks[name.lower()]
+        return t
     for r, dirs, fs in os.walk(lib):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for f in sorted(fs):
@@ -188,13 +220,17 @@ def scan_library(lib, stock=None, progress=None):
         mods.append(m); by_pkg.setdefault(m.group, []).append(m)
     for pkg, rels in banks.items():
         owners = [m for m in by_pkg.get(pkg, []) if any("/fmod/" in a for a in m.assets)]
+        if not owners and all(tgt(p) in stock for p in rels):          # new sounds for a game bank + the pak of the same mod (a voice for a skin)
+            owners = [m for m in by_pkg.get(pkg, []) if not m.error]
         if len(owners) == 1: m = owners[0]
         else:
             m = Mod(rels[0], (os.path.basename(pkg) or "Library") + " (sound bank files)", pkg); m.loose = True; mods.append(m)
-        for p in rels: m.files.append((os.path.join(lib, p), _target(p)))
+        for p in rels: m.files.append((os.path.join(lib, p), tgt(p)))
     for m in mods:
-        hit = [t for _, t in m.files if t in (stock or Stock())]
+        hit = [t for _, t in m.files if t in stock and not t.lower().endswith(".bank")]
         if hit: m.blocked = True; m.error = "would replace a file of the game itself (%s): not supported" % os.path.basename(hit[0])
+        m.replaces = [t for _, t in m.files if t in stock and t.lower().endswith(".bank")]
+        m.unused = [t for _, t in m.files if m.loose and stock.banks and t.lower() == (BANK_DIR + "/" + os.path.basename(t)).lower() and t not in stock]
     mods.sort(key=lambda m: (m.group.lower(), m.name.lower(), m.id.lower()))
     return mods
 
@@ -204,17 +240,25 @@ class Stock:
     """the game's own files. Steam installs manifests beside the exe that list them; without those (another store, a copied game)
        a cautious rule is used instead: paks directly in Content/Paks, the known sound banks and every bank in a subfolder are the game's."""
     def __init__(self, install=None):
-        self.listed = set()
+        self.listed = {}; self.banks = {}         # listed: path in lower case -> as written;  banks: the game's sound banks, file name in lower case -> path
         try:
             for f in os.listdir(install) if install else []:
                 if re.match(r"Manifest_.*\.txt$", f, re.I):
                     for line in open(os.path.join(install, f), encoding="utf8", errors="replace"):
                         p = line.split("	")[0].strip().replace("\\", "/")
-                        if p: self.listed.add(p.lower())
+                        if p: self.listed[p.lower()] = p
         except OSError: pass
+        for low, p in self.listed.items():
+            if low.endswith(".bank") and low.startswith(BANK_DIR.lower() + "/"): self.banks[os.path.basename(low)] = p
+        if install and not self.listed:
+            for r, dirs, fs in os.walk(os.path.join(install, *BANK_DIR.split("/"))):
+                for f in fs:
+                    rel = os.path.relpath(os.path.join(r, f), install).replace("\\", "/")
+                    if f.lower().endswith(".bank") and rel in self: self.banks[f.lower()] = rel
     def __len__(self): return len(self.listed)
     def __contains__(self, rel):
         rel = rel.lower()
+        if rel.startswith(WORKSHOP): return False                  # a Workshop item's folder holds nothing of the game itself
         if rel in self.listed: return True
         folder, name = os.path.split(rel)
         if name.endswith(".bank") and folder == BANK_DIR.lower() and name.split(".")[0] in OWN_BANKS: return True
@@ -223,18 +267,52 @@ class Stock:
 
 def stock_files(install): return Stock(install)
 
+def steamapps(install):
+    """the steamapps folder the game is installed in (<steamapps>/common/Rivals 2), or None"""
+    up = os.path.dirname(os.path.abspath(install)); top = os.path.dirname(up)
+    return top if os.path.basename(up).lower() == "common" and os.path.basename(top).lower() == "steamapps" else None
+
+def workshop_item(target):
+    """the Workshop item id of an install target in a Workshop item's folder, else None"""
+    return target.split("/")[4] if target.lower().startswith(WORKSHOP) else None
+
+def real_path(install, target):
+    """where an install target is on this computer; None for a Workshop target when the game is not in a Steam library"""
+    if workshop_item(target):
+        sa = steamapps(install)
+        return os.path.join(sa, *target.split("/")[1:]) if sa else None
+    return os.path.join(install, *target.split("/"))
+
+def item_folder(install, item):
+    """the folder of Workshop item `item` (it exists only when the user is subscribed to the item), or None"""
+    sa = steamapps(install)
+    return os.path.join(sa, "workshop", "content", "2217000", item) if sa else None
+
+def shown_place(target):
+    """a target's folder in words, for the window"""
+    item = workshop_item(target)
+    if item: return "Steam Workshop item %s/FMODBuild" % item
+    return os.path.dirname(target).replace("Rivals2/Content/", "")
+
 class GameFile:
-    def __init__(self, install, rel):
-        self.rel = rel; self.path = os.path.join(install, rel); st = os.stat(self.path); self.size = st.st_size; self.mtime = st.st_mtime
-        self.owners = []; self.other = []; self.assets = {}; self.error = None
+    """a mod file in the game; stock = one of the game's own files that a library mod replaces (it holds the game's copy or a mod's)"""
+    def __init__(self, install, rel, stock=False):
+        self.rel = rel; self.path = real_path(install, rel); st = os.stat(self.path); self.size = st.st_size; self.mtime = st.st_mtime
+        self.owners = []; self.other = []; self.assets = {}; self.error = None; self.stock = stock
     @property
     def name(self): return os.path.basename(self.rel)
     @property
     def known(self): return bool(self.owners)
 
-def scan_game(install, stock=None):
-    """mod files now in the game: the paks and sound banks that are not the game's own"""
+def scan_game(install, stock=None, targets=()):
+    """mod files now in the game: the paks and sound banks that are not the game's own. targets = the library's install targets: those in
+       Steam Workshop folders are looked for there (only those: the other files in Workshop folders belong to Steam's own Workshop items)"""
     stock = Stock(install) if stock is None else stock; out = []
+    for t in sorted({t for t in targets if workshop_item(t)}, key=str.lower):
+        p = real_path(install, t)
+        if p and os.path.isfile(p): out.append(GameFile(install, t))
+    for t in sorted({t for t in targets if t.lower().endswith(".bank") and t in stock}, key=str.lower):        # the game's banks that library mods replace
+        if os.path.isfile(real_path(install, t)): out.append(GameFile(install, t, stock=True))
     for top, exts in ((PAK_DIR, PAK_PARTS), (BANK_DIR, (".bank",))):
         for r, dirs, fs in os.walk(os.path.join(install, *top.split("/"))):
             dirs.sort()
@@ -256,13 +334,14 @@ class State:
        status[mod.id] = INSTALLED / NOT / PARTLY / DIFFERENT;  files[mod.id] = {target: "same" / "diff" / "missing"}
        clashes[frozenset of two keys] = {"targets": [...], "assets": [...]}   (key = mod id, or "game:" + path for a game file the library does not hold)"""
     def __init__(self, mods, game, hashes):
-        self.mods = mods; self.game = game; self.by_id = {m.id: m for m in mods}
+        self.mods = mods; self.by_id = {m.id: m for m in mods}
         self.gmap = {g.rel.lower(): g for g in game}; self.status = {}; self.files = {}
         for m in mods:
             st = {}
             for src, t in m.files:
                 g = self.gmap.get(t.lower())
-                st[t] = "missing" if not g else "same" if (g.size == os.path.getsize(src) and hashes.md5(g.path) == hashes.md5(src)) else "diff"
+                same = g and g.size == os.path.getsize(src) and hashes.md5(g.path) == hashes.md5(src)
+                st[t] = "same" if same else "missing" if not g or g.stock else "diff"         # a game file of its own that holds something else: not in the game
             self.files[m.id] = st
         full = [m for m in mods if m.files and all(v == "same" for v in self.files[m.id].values())]
         taken = {t.lower() for m in full for _, t in m.files}
@@ -279,7 +358,8 @@ class State:
             for t, s in self.files[m.id].items():
                 g = self.gmap.get(t.lower())
                 if g: (g.owners if s == "same" else g.other).append(m)
-        self.unknown = [g for g in game if not g.owners]
+        self.game = [g for g in game if g.owners or not g.stock]             # the game's own files are shown only while a library mod is in their place
+        self.unknown = [g for g in game if not g.owners and not g.stock]
         for g in self.unknown:
             if g.rel.lower().endswith(".pak"): g.assets, g.error = pak_assets(g.path)
         self.clashes = self._clashes(hashes)
@@ -352,17 +432,20 @@ class State:
            unless a wanted mod takes their place).  -> [{"op": "copy"/"remove", "mod", "src", "target", "keep": game file to save first or None}]"""
         ops = []; wt = self._overwritten(wanted); seen = set()
         def keep(t):
-            g = self.gmap.get(t.lower()); return g if g and not g.owners else None
+            g = self.gmap.get(t.lower()); return g if g and not g.owners and not g.stock else None
+        def original(t):                                # the game's own copy is in its place now: save it before it is replaced
+            g = self.gmap.get(t.lower()); return bool(g and g.stock and not g.owners)
         for m in self.mods:
             if m.id in wanted or self.status[m.id] == NOT: continue
             for _, t in m.files:
                 if self.files[m.id][t] == "same" and t.lower() not in wt and t.lower() not in seen:
-                    seen.add(t.lower()); ops.append({"op": "remove", "mod": m, "src": None, "target": t, "keep": keep(t)})
+                    g = self.gmap.get(t.lower())
+                    seen.add(t.lower()); ops.append({"op": "restore" if g and g.stock else "remove", "mod": m, "src": None, "target": t, "keep": keep(t), "original": False})
         for m in self.mods:
             if m.id not in wanted or m.blocked: continue
             for src, t in m.files:
                 if self.files[m.id][t] != "same" and ("c", t.lower()) not in seen:
-                    seen.add(("c", t.lower())); ops.append({"op": "copy", "mod": m, "src": src, "target": t, "keep": keep(t)})
+                    seen.add(("c", t.lower())); ops.append({"op": "copy", "mod": m, "src": src, "target": t, "keep": keep(t), "original": original(t)})
         return ops
 
 def describe(info, limit=4):
@@ -391,27 +474,52 @@ def _copy(src, dst):
 
 def apply(ops, install, lib, progress=None):
     """carries out a plan. -> (number of steps done, [error texts], folder in the library that received kept game files or None)"""
-    done = 0; errors = []; kept = None
+    done = 0; errors = []; kept = None; unsubscribed = []
     for i, o in enumerate(ops):
-        dst = os.path.join(install, *o["target"].split("/"))
-        if progress: progress(("Installing " if o["op"] == "copy" else "Removing ") + os.path.basename(o["target"]), i / max(1, len(ops)))
+        dst = real_path(install, o["target"]); item = workshop_item(o["target"])
+        if progress: progress({"copy": "Installing ", "restore": "Putting back the game's "}.get(o["op"], "Removing ") + os.path.basename(o["target"]), i / max(1, len(ops)))
+        if dst is None:
+            errors.append("%s: Rivals 2 is not in a Steam library folder, so its Steam Workshop folder is unknown" % os.path.basename(o["target"])); continue
+        if item and o["op"] == "copy" and not os.path.isdir(item_folder(install, item)):     # never make a Workshop item's folder: Steam owns it
+            if item not in unsubscribed: unsubscribed.append(item)
+            continue
         try:
             if o["keep"] is not None and os.path.exists(dst):
                 if kept is None: kept = _unique(os.path.join(lib, KEPT, time.strftime("%Y-%m-%d %H%M")))
                 _copy(dst, os.path.join(kept, *o["target"].split("/")))
-            if o["op"] == "copy": _copy(o["src"], dst)
+            if o["op"] == "copy":
+                if o.get("original") and os.path.exists(dst):
+                    try: _copy(dst, original_copy(o["target"]))
+                    except OSError as e:
+                        errors.append("%s: not replaced, because the game's own copy could not be saved in %s (%s)" % (os.path.basename(o["target"]), ORIGINALS, e.strerror or e)); continue
+                _copy(o["src"], dst)
+            elif o["op"] == "restore":
+                if not os.path.isfile(original_copy(o["target"])): errors.append(_no_original(o["target"])); continue
+                _copy(original_copy(o["target"]), dst)
             elif os.path.exists(dst): os.remove(dst)
             done += 1
         except PermissionError: errors.append("%s: the file is in use or protected (close Rivals 2 and try again)" % os.path.basename(o["target"]))
         except OSError as e: errors.append("%s: %s" % (os.path.basename(o["target"]), e.strerror or e))
+    for item in unsubscribed:
+        errors.append("The sound banks for Steam Workshop item %s were not installed: you are not subscribed to it. Subscribe to it in Steam "
+                      "(https://steamcommunity.com/sharedfiles/filedetails/?id=%s), wait for the download, then press Apply changes again." % (item, item))
     if progress: progress("Done", 1.0)
     return done, errors, kept
 
+def _no_original(target):
+    return ("%s: the game's own copy was not saved in %s, so it cannot be put back here. In Steam, use Properties > Installed Files > "
+            "Verify integrity of game files to get it back." % (os.path.basename(target), ORIGINALS))
+
 def remove_game_files(gfiles, lib):
-    """removes mod files from the game; a file the library has no copy of is first saved into the library. -> (errors, kept folder or None)"""
+    """removes mod files from the game (a game file of its own gets its saved original back); a file the library has no copy of is first
+       saved into the library. -> (errors, kept folder or None)"""
     errors = []; kept = None
     for g in gfiles:
         try:
+            if g.stock:
+                if os.path.isfile(original_copy(g.rel)): _copy(original_copy(g.rel), g.path)
+                else: errors.append(_no_original(g.rel))
+                continue
             if not g.owners:
                 if kept is None: kept = _unique(os.path.join(lib, KEPT, time.strftime("%Y-%m-%d %H%M")))
                 _copy(g.path, os.path.join(kept, *g.rel.split("/")))
@@ -447,6 +555,13 @@ def _unpack(p, dest):
     if not tar: raise ValueError("this computer has no tar program to open it; unpack it yourself and add it as a folder")
     r = subprocess.run([tar, "-xf", p, "-C", dest], capture_output=True, text=True, creationflags=0x08000000 if os.name == "nt" else 0)
     if r.returncode: raise ValueError("could not be unpacked (%s); unpack it yourself and add it as a folder" % (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+
+def only_folder(src):
+    """the folder an unpacked archive really starts in: as long as src holds nothing but one sub-folder (other than a Rivals2 layout), that sub-folder"""
+    while True:
+        inside = os.listdir(src)
+        if len(inside) == 1 and os.path.isdir(os.path.join(src, inside[0])) and inside[0].lower() != "rivals2": src = os.path.join(src, inside[0])
+        else: return src
 
 def add_to_library(lib, paths, progress=None):
     """copies files, folders and archives into the library. -> (list of what was added, [error texts])"""
@@ -489,11 +604,7 @@ def add_music_build(lib, source, name, progress=None):
         except (OSError, ValueError, zipfile.BadZipFile) as e:
             if tmp: shutil.rmtree(tmp, ignore_errors=True)
             return [], ["%s: %s" % (shown, e)]
-        src = tmp
-        while True:                                 # an archive that holds the build inside one folder: that folder is the build
-            inside = os.listdir(src)
-            if len(inside) == 1 and os.path.isdir(os.path.join(src, inside[0])) and inside[0].lower() != "rivals2": src = os.path.join(src, inside[0])
-            else: break
+        src = only_folder(tmp)                      # an archive that holds the build inside one folder: that folder is the build
     elif not os.path.isdir(src): return [], [shown + ": is not a folder"]
     elif (src.lower() + os.sep).startswith(os.path.abspath(lib).lower() + os.sep): return [], [shown + ": is already inside the library"]
     try:

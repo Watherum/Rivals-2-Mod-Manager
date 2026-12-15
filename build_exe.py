@@ -19,7 +19,7 @@ open(os.path.join(WORK, "version.txt"), "w", encoding="utf-8").write(
     % (VERSION, VERSION, ", ".join("StringStruct(%r, %r)" % kv for kv in strings.items())))
 subprocess.check_call([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed", "--noupx", "--name", NAME,
     "--distpath", DIST, "--workpath", os.path.join(WORK, "work"), "--specpath", WORK, "--icon", os.path.join(H, "icon.ico"), "--version-file", os.path.join(WORK, "version.txt"),
-    "--hidden-import", "modlib", "--hidden-import", "pakreader", "--hidden-import", "updater", "--hidden-import", "updater", "--exclude-module", "PIL", "--exclude-module", "numpy", "--paths", H,
+    "--hidden-import", "modlib", "--hidden-import", "pakreader", "--hidden-import", "updater", "--hidden-import", "gamebanana", "--exclude-module", "PIL", "--exclude-module", "numpy", "--paths", H,
     "--add-data", os.path.join(H, "icon.ico") + os.pathsep + ".", "--add-data", os.path.join(H, "logo.png") + os.pathsep + ".", os.path.join(H, "mod_manager.py")])
 exe = os.path.join(DIST, NAME + ".exe")
 print("\nDONE  %s  version %s  (%.0f MB)" % (exe, VTXT, os.path.getsize(exe) / 1e6))

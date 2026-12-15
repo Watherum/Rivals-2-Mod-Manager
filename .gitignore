@@ -3,6 +3,7 @@ settings.json
 settings*.json
 cache.json
 Mod_Library/
+original_files/
 
 # --- mod files never belong in this repo ---
 *.pak
