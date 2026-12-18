@@ -2,7 +2,7 @@
    change the same game files, and installs / removes them. Start with:  python mod_manager.py"""
 import os, sys, time, queue, threading
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox, simpledialog
+from tkinter import ttk, filedialog, simpledialog, font as tkfont
 import modlib as L, updater as U, gamebanana as GB
 
 VERSION = "1.0.0"                         # raise this before every release; the release's tag on GitHub must be the same number (v1.0.0)
@@ -67,13 +67,62 @@ def box_image(kind, c):
     if kind == "some": im.put(c["accent"], to=(4, 7, 12, 9))
     return im
 
+class Alerts:
+    """the program's own message windows, used in place of Windows' fixed-size ones: they follow the theme, can be resized, and a long text scrolls,
+       so a list of changes is always shown whole. Same calls as tkinter.messagebox: showinfo / showwarning / showerror / askyesno(title, text)"""
+    app = None; LINES = 24                    # the App that owns the windows; the tallest a window opens (more text scrolls, and the window can be made larger)
+    def showinfo(self, title, text, parent=None, **k): self.show("info", title, text, parent)
+    def showwarning(self, title, text, parent=None, **k): self.show("warning", title, text, parent)
+    def showerror(self, title, text, parent=None, **k): self.show("error", title, text, parent)
+    def askyesno(self, title, text, parent=None, icon="question", **k): return self.show(icon, title, text, parent, True)
+
+    def show(self, kind, title, text, parent=None, ask=False):
+        """opens the window and waits for the answer -> True for Yes / OK"""
+        app = self.app; c = THEMES[app.theme]; parent = parent or app.root; held = parent.grab_current(); answer = [False]
+        w = tk.Toplevel(parent); w.withdraw(); w.title(title); w.transient(parent); w.configure(bg=c["bg"]); w.minsize(340, 130)
+        f = ttk.Frame(w, padding=(16, 14, 16, 12)); f.pack(fill="both", expand=True); f.columnconfigure(1, weight=1); f.rowconfigure(0, weight=1)
+        tk.Label(f, bitmap=kind, bg=c["bg"], fg={"warning": c["orange"], "error": c["red"]}.get(kind, c["accent"])).grid(row=0, column=0, sticky="n", padx=(0, 14), pady=(2, 0))
+        fn = tkfont.Font(family="Segoe UI", size=9); cols = min(78, max(44, max(len(l) for l in text.split("\n")) + 2)); wide = cols * fn.measure("0") - 4
+        n = sum(max(1, -(-(fn.measure(l) * 11 // 10) // wide)) for l in text.split("\n"))         # lines on screen, wrapped ones counted (a little generously)
+        t = tk.Text(f, width=cols, height=max(2, min(n, self.LINES)), wrap="word", font=fn, relief="flat", borderwidth=0, highlightthickness=0,
+                    background=c["bg"], foreground=c["fg"], selectbackground=c["sel"], selectforeground=c["selfg"], cursor="arrow")
+        t.grid(row=0, column=1, sticky="nsew"); t.insert("1.0", text); t.configure(state="disabled"); sb = ttk.Scrollbar(f, command=t.yview)
+        def scrolled(a, b):                   # the scroll bar appears once the text does not fit, and then stays
+            sb.set(a, b)
+            if (float(a) > 0 or float(b) < 1) and not sb.winfo_manager(): sb.grid(row=0, column=2, sticky="ns", padx=(8, 0))
+        def close(v):
+            answer[0] = v
+            try: w.grab_release()
+            except tk.TclError: pass
+            w.destroy()
+        b = ttk.Frame(f); b.grid(row=1, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        if ask:
+            first = ttk.Button(b, text="Yes", command=lambda: close(True)); ttk.Button(b, text="No", command=lambda: close(False)).pack(side="right"); first.pack(side="right", padx=6)
+            w.bind("<y>", lambda _: close(True)); w.bind("<n>", lambda _: close(False))
+        else: first = ttk.Button(b, text="OK", command=lambda: close(True)); first.pack(side="right")
+        w.bind("<Return>", lambda _: w.focus_get().invoke() if isinstance(w.focus_get(), ttk.Button) else close(True)); w.bind("<Escape>", lambda _: close(not ask)); w.protocol("WM_DELETE_WINDOW", lambda: close(not ask))
+        if n > self.LINES: sb.grid(row=0, column=2, sticky="ns", padx=(8, 0))
+        dark_title_bar(w, app.theme == "dark"); w.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w.winfo_reqwidth()) // 2; y = parent.winfo_rooty() + (parent.winfo_height() - w.winfo_reqheight()) // 3
+        w.geometry("+%d+%d" % (max(0, x), max(0, y))); w.deiconify(); w.update(); t.configure(yscrollcommand=scrolled); scrolled(*t.yview())       # only now does the text know its size
+        try: w.grab_set()
+        except tk.TclError: pass
+        first.focus_set(); self.win = w; parent.wait_window(w); self.win = None
+        try:
+            if held and held.winfo_exists(): held.grab_set()            # e.g. the Add mods window, when the message came from it
+        except tk.TclError: pass
+        return answer[0]
+
+box = Alerts()
+
 class App:
     def __init__(self, root, sync=False):
-        self.root = root; self.sync = sync; self.S = L.load_settings(); self.hashes = L.Hashes(os.path.join(L.data_dir(), "cache.json"))
+        self.root = root; self.sync = sync; Alerts.app = self; self.S = L.load_settings(); self.hashes = L.Hashes(os.path.join(L.data_dir(), "cache.json"))
         if not self.S["library_dir"]:                       # first start: a library folder next to the program, made right away
             try: os.makedirs(L.default_library(), exist_ok=True); self.S["library_dir"] = L.default_library(); L.save_settings(self.S)
             except OSError: pass                            # e.g. the exe lies in a protected folder: the user picks one
         self.mods = []; self.state = None; self.wanted = set(); self.busy = False; self.q = queue.Queue(); self.add_dialog = None; self.del_mode = False; self.marked = set(); self.update_dialog = None
+        self.opened = set(); self.filtered = False          # folders of the library list the user opened (all start closed); filtered = the list was last filled for a search
         root.title(TITLE); root.geometry("1180x720"); root.minsize(900, 520)
         self.theme = self.S.get("theme") if self.S.get("theme") in THEMES else system_theme()
         self.style = ttk.Style(); self.img = {}; self.rows = {}
@@ -140,9 +189,11 @@ class App:
         ttk.Label(top, text="Mod library folder").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
         e = ttk.Entry(top, textvariable=self.v_lib); e.grid(row=1, column=1, sticky="ew", pady=(6, 0)); e.bind("<Return>", lambda _: self.set_library(self.v_lib.get())); e.bind("<FocusOut>", lambda _: self.set_library(self.v_lib.get()))
         ttk.Button(top, text="Open", command=lambda: self.open_folder(self.S["library_dir"])).grid(row=1, column=2, padx=(6, 0), pady=(6, 0)); ttk.Button(top, text="Browse...", command=self.browse_library).grid(row=1, column=3, padx=(6, 0), pady=(6, 0))
-        self.v_dark = tk.BooleanVar(value=self.theme == "dark"); ttk.Checkbutton(top, text="Dark mode", variable=self.v_dark, command=self.toggle_theme).grid(row=0, column=4, padx=(14, 0)); ttk.Button(top, text="Refresh", command=self.refresh).grid(row=1, column=4, padx=(14, 0), pady=(6, 0))
+        ttk.Button(top, text="Open the game's mods folder", command=lambda: self.open_folder(os.path.join(self.S["install_dir"], *L.MODS_DIR.split("/")) if self.S["install_dir"] else "")).grid(row=0, column=4, padx=(14, 0), sticky="ew")
+        ttk.Button(top, text="Refresh", command=self.refresh).grid(row=1, column=4, padx=(14, 0), pady=(6, 0), sticky="ew")
 
         bottom = ttk.Frame(r, padding=(10, 4, 10, 8)); bottom.pack(fill="x", side="bottom")
+        self.v_dark = tk.BooleanVar(value=self.theme == "dark"); ttk.Checkbutton(bottom, text="Dark mode", variable=self.v_dark, command=self.toggle_theme).pack(side="left", padx=(0, 12))
         ttk.Label(bottom, text="Version " + VERSION, style="Dim.TLabel").pack(side="left", padx=(0, 6))
         self.b_update = ttk.Button(bottom, text="Check for updates", command=self.check_updates); self.b_update.pack(side="left", padx=(0, 12))
         self.v_sum = tk.StringVar(); ttk.Label(bottom, textvariable=self.v_sum).pack(side="left")
@@ -185,7 +236,6 @@ class App:
 
         gbar = ttk.Frame(gam); gbar.pack(fill="x", side="bottom", pady=(6, 0))
         ttk.Button(gbar, text="Copy to library", command=self.game_to_library).pack(side="left"); ttk.Button(gbar, text="Remove from game", command=self.game_remove).pack(side="left", padx=4)
-        ttk.Button(gbar, text="Open the game's mods folder", command=lambda: self.open_folder(os.path.join(self.S["install_dir"], *L.MODS_DIR.split("/")) if self.S["install_dir"] else "")).pack(side="left")
         self.v_game = tk.StringVar(); ttk.Label(gbar, textvariable=self.v_game, style="Dim.TLabel").pack(side="left", padx=10)
         self.gtree = ttk.Treeview(gam, columns=("file", "where", "size", "date", "mod", "clash"), show="headings", selectmode="extended")
         for c, t, w, a in (("file", "File", 280, "w"), ("where", "Folder in the game", 130, "w"), ("size", "Size", 80, "e"), ("date", "Changed", 120, "w"), ("mod", "Library mod", 330, "w"), ("clash", "Conflicts with", 150, "w")):
@@ -214,7 +264,7 @@ class App:
             elif m[0] == "c": m[1](m[2])
             else:
                 self.busy = False; self.v_step.set(""); self.bar["value"] = 0
-                if isinstance(m[2], Exception): messagebox.showerror(L.APP, "Something went wrong:\n\n%s" % m[2]); self.summary()
+                if isinstance(m[2], Exception): box.showerror(L.APP, "Something went wrong:\n\n%s" % m[2]); self.summary()
                 else: m[1](m[2])
 
     def background(self, work, done):
@@ -264,15 +314,23 @@ class App:
         f = self.v_find.get().strip().lower()
         return [m for m in self.mods if not f or f in m.name.lower() or f in m.group.lower()]
 
+    def note_open(self):
+        """remembers which folders of the library list are open (not while a search shows them all open)"""
+        if not self.filtered:
+            for i in self.tree.get_children(): (self.opened.add if self.tree.item(i, "open") else self.opened.discard)(i)
+
     def fill_tree(self):
-        t = self.tree; closed = {i for i in t.get_children() if not t.item(i, "open")}; focus = t.focus()
+        """folders start closed and stay as the user left them; a search shows its hits with every folder open"""
+        t = self.tree; self.note_open(); focus = t.focus(); find = self.filtered = bool(self.v_find.get().strip())
         t.delete(*t.get_children()); self.rows = {}
         for m in self.shown():
             g = "g:" + m.group
-            if not t.exists(g): t.insert("", "end", iid=g, text=" " + (m.group or "Library folder"), open=g not in closed, tags=("group",)); self.rows[g] = []
+            if not t.exists(g): t.insert("", "end", iid=g, text=" " + (m.group or "Library folder"), open=find or g in self.opened, tags=("group",)); self.rows[g] = []
             t.insert(g, "end", iid=m.id, text=" " + m.name); self.rows[g].append(m)
         self.update_rows()
-        if focus and t.exists(focus): t.selection_set(focus); t.focus(focus)
+        if not find: self.opened &= set(t.get_children())
+        if focus and t.exists(focus) and (not t.parent(focus) or t.item(t.parent(focus), "open")): t.selection_set(focus); t.focus(focus)
+        elif focus and t.exists(focus): t.selection_set(t.parent(focus)); t.focus(t.parent(focus))       # the picked mod is hidden again: pick its folder
         else: self.show_details()
 
     def open_all(self, opened):
@@ -344,7 +402,7 @@ class App:
             self.wanted = self.wanted - ids if ids and ids <= self.wanted else self.wanted | ids
         else:
             m = self.state.by_id[row]
-            if m.blocked: messagebox.showinfo(L.APP, "%s cannot be installed by the manager:\n\n%s." % (m.name, m.error)); return
+            if m.blocked: box.showinfo(L.APP, "%s cannot be installed by the manager:\n\n%s." % (m.name, m.error)); return
             self.wanted ^= {row}
         self.update_rows()
 
@@ -411,21 +469,21 @@ class App:
 
     def picked_game(self):
         l = [self.grow[i] for i in self.gtree.selection()]
-        if not l: messagebox.showinfo(L.APP, "Select one or more files in the list first.")
+        if not l: box.showinfo(L.APP, "Select one or more files in the list first.")
         return l
 
     def need_library(self):
         if self.S["library_dir"] and os.path.isdir(self.S["library_dir"]): return True
-        messagebox.showinfo(L.APP, "Choose a mod library folder first."); return False
+        box.showinfo(L.APP, "Choose a mod library folder first."); return False
 
     def game_to_library(self):
         l = self.picked_game()
         if not l or not self.need_library(): return
         new = [g for g in l if not g.owners]
-        if not new: messagebox.showinfo(L.APP, "The library already has an identical copy of the selected file%s." % ("" if len(l) == 1 else "s")); return
+        if not new: box.showinfo(L.APP, "The library already has an identical copy of the selected file%s." % ("" if len(l) == 1 else "s")); return
         def done(res):
             dest, errors = res
-            self.refresh(then=lambda: messagebox.showinfo(L.APP, "Copied %d file%s to the library folder \"%s\"." % (len(new) - len(errors), "" if len(new) - len(errors) == 1 else "s", os.path.basename(dest)) + ("\n\nNot copied:\n" + "\n".join(errors) if errors else "")))
+            self.refresh(then=lambda: box.showinfo(L.APP, "Copied %d file%s to the library folder \"%s\"." % (len(new) - len(errors), "" if len(new) - len(errors) == 1 else "s", os.path.basename(dest)) + ("\n\nNot copied:\n" + "\n".join(errors) if errors else "")))
         self.run(lambda prog: L.copy_game_to_library(new, self.S["library_dir"]), done)
 
     def game_remove(self):
@@ -433,52 +491,52 @@ class App:
         if not l: return
         new = [g for g in l if not g.owners]
         if new and not self.need_library(): return
-        if L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first."); return
+        if L.game_running(): box.showwarning(L.APP, "Rivals 2 is running. Close the game first."); return
         text = "Remove %d file%s from the game?" % (len(l), "" if len(l) == 1 else "s")
         if new: text += "\n\n%d of them %s not in the library and will be saved there first, in \"%s\"." % (len(new), "is" if len(new) == 1 else "are", L.KEPT)
-        if not messagebox.askyesno(L.APP, text): return
+        if not box.askyesno(L.APP, text): return
         def done(res):
             errors, kept = res
-            self.refresh(then=(lambda: messagebox.showwarning(L.APP, "Not removed:\n\n" + "\n".join(errors))) if errors else None)
+            self.refresh(then=(lambda: box.showwarning(L.APP, "Not removed:\n\n" + "\n".join(errors))) if errors else None)
         self.run(lambda prog: L.remove_game_files(l, self.S["library_dir"]), done)
 
     # ------------------------------------------------------------ apply
     def apply(self):
         if self.busy or not self.state or self.del_mode: return
-        if not self.have_game(): messagebox.showinfo(L.APP, "Set the Rivals 2 folder first (the folder that contains Rivals2)."); return
+        if not self.have_game(): box.showinfo(L.APP, "Set the Rivals 2 folder first (the folder that contains Rivals2)."); return
         st = self.state; blocked = st.blocked(self.wanted)
         if blocked:
-            messagebox.showerror(L.APP, "These selected mods cannot be in the game together, because they install a different file under the same name:\n\n"
-                + "\n".join("%s  and  %s" % (st.label(a), st.label(b)) for a, b in blocked[:10]) + "\n\nUntick one of each pair."); return
+            box.showerror(L.APP, "These selected mods cannot be in the game together, because they install a different file under the same name:\n\n"
+                + "\n".join("%s  and  %s" % (st.label(a), st.label(b)) for a, b in blocked) + "\n\nUntick one of each pair."); return
         con = st.conflicts(self.wanted); pairs = sorted({tuple(sorted((a, b), key=lambda k: k.startswith("game:"))) for a in con for b in con[a]}, key=lambda p: (st.label(p[0]).lower(), st.label(p[1]).lower()))
         pairs = [p for p in pairs if not p[0].startswith("game:")]            # two files that are only in the game are not this selection's doing
         if pairs:                          # a conflict stops Apply (user's decision 2026-12-06): the selection must be free of them first
             game = any(b.startswith("game:") for _, b in pairs); mods = any(not b.startswith("game:") for _, b in pairs)
             text = "Changes cannot be applied while the selection has %s:\n\n" % ("a conflict" if len(pairs) == 1 else "%d conflicts" % len(pairs))
-            text += "\n".join("    %s  /  %s" % (st.label(a), st.label(b)) for a, b in pairs[:12]) + ("\n    ... and %d more" % (len(pairs) - 12) if len(pairs) > 12 else "")
+            text += "\n".join("    %s  /  %s" % (st.label(a), st.label(b)) for a, b in pairs)
             text += "\n\nEach pair changes the same game files, so the game would use only one of the two."
             if mods: text += "\nUntick one mod of each pair."
             if game: text += "\nA file that is in the game but not in the library: untick the mod, or remove that file on the \"In the game\" tab."
-            messagebox.showerror(L.APP, text); return
+            box.showerror(L.APP, text); return
         ops = st.plan(self.wanted)
         if not ops: return
-        if L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first."); return
+        if L.game_running(): box.showwarning(L.APP, "Rivals 2 is running. Close the game first."); return
         names = lambda *op: sorted({o["mod"].name for o in ops if o["op"] in op})
         add = names("copy"); rem = names("remove", "restore"); kept = [o for o in ops if o["keep"] is not None]; orig = [o for o in ops if o.get("original")]
-        def lines(l): return "\n".join("    " + n for n in l[:12]) + ("\n    ... and %d more" % (len(l) - 12) if len(l) > 12 else "")
+        def lines(l): return "\n".join("    " + n for n in l)            # every mod is listed: the window scrolls and can be made larger
         text = ""
         if add: text += "Install %d mod%s:\n%s\n\n" % (len(add), "" if len(add) == 1 else "s", lines(add))
         if rem: text += "Remove %d mod%s from the game (they stay in the library):\n%s\n\n" % (len(rem), "" if len(rem) == 1 else "s", lines(rem))
         if orig: text += "%d of the game's own sound bank%s will be replaced. %s saved first in the folder \"%s\" next to this program and put back when you untick the mod.\n\n" % (
             len(orig), "" if len(orig) == 1 else "s", "It is" if len(orig) == 1 else "They are", L.ORIGINALS)
         if kept: text += "%d game file%s that the library has no copy of will be saved to the library folder \"%s\" before being replaced or removed.\n\n" % (len(kept), "" if len(kept) == 1 else "s", L.KEPT)
-        if not messagebox.askyesno(L.APP, text + "Continue?", icon="question"): return
+        if not box.askyesno(L.APP, text + "Continue?", icon="question"): return
         def done(res):
             n, errors, keptdir = res; msg = "Done: %d file%s changed in the game." % (n, "" if n == 1 else "s")
             if keptdir: msg += "\n\nReplaced game files were saved in the library: %s" % os.path.relpath(keptdir, self.S["library_dir"])
-            if errors: msg += "\n\nThese could not be changed:\n" + "\n".join(errors[:15])
+            if errors: msg += "\n\nThese could not be changed:\n" + "\n".join(errors)
             keep = set(self.wanted) if errors else None
-            self.refresh(keep=keep, then=lambda: (messagebox.showwarning if errors else messagebox.showinfo)(L.APP, msg))
+            self.refresh(keep=keep, then=lambda: (box.showwarning if errors else box.showinfo)(L.APP, msg))
         self.run(lambda prog: L.apply(ops, self.S["install_dir"], self.S["library_dir"], prog), done)
 
     # ------------------------------------------------------------ renaming a folder, delete mode
@@ -486,27 +544,27 @@ class App:
         """renames the library folder picked in the list (or the folder of the picked mod)"""
         if self.busy or not self.state or not self.need_library(): return
         row = self.tree.focus() if self.tree.selection() else ""
-        if not row: messagebox.showinfo(L.APP, "Select a folder in the list first (or one of its mods)."); return
+        if not row: box.showinfo(L.APP, "Select a folder in the list first (or one of its mods)."); return
         group = row[2:] if row.startswith("g:") else self.state.by_id[row].group
-        if not group: messagebox.showinfo(L.APP, "These mods lie directly in the library folder, which is not renamed here.\n\nOnly the folders inside the library can be renamed."); return
+        if not group: box.showinfo(L.APP, "These mods lie directly in the library folder, which is not renamed here.\n\nOnly the folders inside the library can be renamed."); return
         old = group.split("/")[-1]
         new = simpledialog.askstring(L.APP, "New name of the folder \"%s\":" % old, initialvalue=old, parent=self.root)
         if new is None or L.clean_name(new) == old: return
         ng, err = L.rename_folder(self.S["library_dir"], group, new, self.hashes)
-        if err: messagebox.showerror(L.APP, err); return
+        if err: box.showerror(L.APP, err); return
         move = lambda ids: {L.moved_id(i, group, ng) for i in ids}
         self.marked = move(self.marked); t = self.tree
-        closed = [L.moved_id(i[2:], group, ng) for i in t.get_children() if not t.item(i, "open")]; pick = "g:" + ng if row.startswith("g:") else L.moved_id(row, group, ng)
+        self.note_open(); opened = {"g:" + L.moved_id(i[2:], group, ng) for i in self.opened}; pick = "g:" + ng if row.startswith("g:") else L.moved_id(row, group, ng)
         def then():
-            for g in closed:
-                if t.exists("g:" + g): t.item("g:" + g, open=False)
+            for g in opened:
+                if t.exists(g): t.item(g, open=True)
             if t.exists(pick): t.selection_set(pick); t.focus(pick); t.see(pick)
         self.refresh(keep=move(self.wanted), then=then)
 
     def enter_delete(self):
         """delete mode: every box is cleared and now marks a mod to delete from the library; the ticks for the game come back when the mode is left"""
         if self.busy or self.del_mode or not self.state or not self.need_library(): return
-        if not self.mods: messagebox.showinfo(L.APP, "The library has no mods to delete."); return
+        if not self.mods: box.showinfo(L.APP, "The library has no mods to delete."); return
         self.del_mode = True; self.marked = set()
         for b in self.normal_only: b.state(["disabled"])
         self.c_preset.state(["disabled"]); self.sel_row.pack_forget(); self.dbar.pack(fill="x", pady=(0, 6), before=self.pw); self.update_rows()
@@ -520,31 +578,31 @@ class App:
     def delete_selected(self):
         if self.busy or not self.del_mode or not self.state: return
         mods = [m for m in self.mods if m.id in self.marked]
-        if not mods: messagebox.showinfo(L.APP, "Tick the mods to delete first."); return
+        if not mods: box.showinfo(L.APP, "Tick the mods to delete first."); return
         n = len(mods); names = sorted((self.state.label(m.id) for m in mods), key=str.lower)
-        text = "Delete %s from the library?\n\n" % ("this mod" if n == 1 else "these %d mods" % n) + "\n".join("    " + x for x in names[:12]) + ("\n    ... and %d more" % (n - 12) if n > 12 else "")
+        text = "Delete %s from the library?\n\n" % ("this mod" if n == 1 else "these %d mods" % n) + "\n".join("    " + x for x in names)
         text += "\n\nTheir files are moved to the Recycle Bin. A folder that is left without any mod goes with them."
         if self.have_game() and any(g.stock and g.owners and all(o.id in self.marked for o in g.owners) for g in self.state.game):
             text += "\n\nThe game's own sound banks that they replace in the game now are put back."
-        if not messagebox.askyesno(L.APP, text, icon="warning"): return
+        if not box.askyesno(L.APP, text, icon="warning"): return
         # their files in the game: only those no other library mod (one that stays) also provides
         game = [g for g in self.state.game if g.owners and all(o.id in self.marked for o in g.owners)] if self.have_game() else []
         own = [g for g in game if g.stock]; game = [g for g in game if not g.stock]       # the game's own files always get their original back
-        if own and L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
+        if own and L.game_running(): box.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
         if game:
             k = len({o.id for g in game for o in g.owners})
-            if not messagebox.askyesno(L.APP, "%s in the game now.\n\nRemove %s from the game as well?\n\nNo = delete from the library only: the files stay in the game and are listed on the \"In the game\" tab as not in the library."
+            if not box.askyesno(L.APP, "%s in the game now.\n\nRemove %s from the game as well?\n\nNo = delete from the library only: the files stay in the game and are listed on the \"In the game\" tab as not in the library."
                                        % ("This mod is" if n == 1 else "%d of these mods are" % k, "it" if k == 1 else "them")): game = []
-            elif L.game_running(): messagebox.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
+            elif L.game_running(): box.showwarning(L.APP, "Rivals 2 is running. Close the game first.\n\nNothing was deleted."); return
         lib = self.S["library_dir"]; ids = set(self.marked)
         def work(prog):
             errors = L.remove_game_files(own + game, lib)[0] if own or game else []
             gone, e2 = L.delete_mods(lib, mods, recycle=not os.environ.get("RMM_DATA"), progress=prog)       # the tests delete for real: no Recycle Bin
             return gone, errors + e2
         def done(res):
-            gone, errors = res; msg = "Deleted %d mod%s from the library." % (gone, "" if gone == 1 else "s") + ("\n\nThese could not be deleted:\n" + "\n".join(errors[:15]) if errors else "")
+            gone, errors = res; msg = "Deleted %d mod%s from the library." % (gone, "" if gone == 1 else "s") + ("\n\nThese could not be deleted:\n" + "\n".join(errors) if errors else "")
             keep = self.wanted - ids; self.leave_delete()
-            self.refresh(keep=keep, then=lambda: (messagebox.showwarning if errors else messagebox.showinfo)(L.APP, msg))
+            self.refresh(keep=keep, then=lambda: (box.showwarning if errors else box.showinfo)(L.APP, msg))
         self.run(work, done)
 
     # ------------------------------------------------------------ presets
@@ -552,11 +610,11 @@ class App:
         n = self.v_preset.get(); lib = self.S["library_dir"]
         if n == NO_PRESET or not self.state or self.del_mode: return
         try: ids = L.load_preset(lib, n)
-        except Exception as e: messagebox.showerror(L.APP, "The preset \"%s\" could not be read:\n\n%s" % (n, e)); self.v_preset.set(NO_PRESET); return
+        except Exception as e: box.showerror(L.APP, "The preset \"%s\" could not be read:\n\n%s" % (n, e)); self.v_preset.set(NO_PRESET); return
         gone = [i for i in ids if i not in self.state.by_id]
         self.S["preset"] = n; L.save_settings(self.S); self.set_wanted(set(ids) - set(gone))
-        if gone: messagebox.showwarning(L.APP, "%d mod%s of the preset \"%s\" %s no longer in the library:\n\n%s\n\nThe rest of the preset is selected. Save the preset to drop the missing ones from it."
-                                        % (len(gone), "" if len(gone) == 1 else "s", n, "is" if len(gone) == 1 else "are", "\n".join(gone[:15])))
+        if gone: box.showwarning(L.APP, "%d mod%s of the preset \"%s\" %s no longer in the library:\n\n%s\n\nThe rest of the preset is selected. Save the preset to drop the missing ones from it."
+                                        % (len(gone), "" if len(gone) == 1 else "s", n, "is" if len(gone) == 1 else "are", "\n".join(gone)))
 
     def save_preset(self):
         n = self.v_preset.get()
@@ -570,20 +628,20 @@ class App:
         n = L.clean_name(n or "")
         if not n: return
         lib = self.S["library_dir"]
-        if n.lower() in [p.lower() for p in L.list_presets(lib)] and not messagebox.askyesno(L.APP, "A preset named \"%s\" exists. Replace it?" % n): return
+        if n.lower() in [p.lower() for p in L.list_presets(lib)] and not box.askyesno(L.APP, "A preset named \"%s\" exists. Replace it?" % n): return
         L.save_preset(lib, n, self.wanted); self.c_preset["values"] = [NO_PRESET] + L.list_presets(lib); self.v_preset.set(n); self.S["preset"] = n; L.save_settings(self.S)
         self.v_step.set("Preset \"%s\" saved (%d mods)" % (n, len(self.wanted)))
 
     def delete_preset(self):
         n = self.v_preset.get()
-        if n == NO_PRESET or not messagebox.askyesno(L.APP, "Delete the preset \"%s\"?\n\nThe mods themselves stay in the library and in the game." % n): return
+        if n == NO_PRESET or not box.askyesno(L.APP, "Delete the preset \"%s\"?\n\nThe mods themselves stay in the library and in the game." % n): return
         L.delete_preset(self.S["library_dir"], n); self.c_preset["values"] = [NO_PRESET] + L.list_presets(self.S["library_dir"]); self.v_preset.set(NO_PRESET)
 
     # ------------------------------------------------------------ folders
     def detect(self):
         p = L.find_install()
         if p: self.set_install(p)
-        else: messagebox.showinfo(L.APP, "Rivals 2 was not found in your Steam libraries. Use Browse.\n\nSteam shows the folder under: right-click Rivals 2 > Manage > Browse local files.")
+        else: box.showinfo(L.APP, "Rivals 2 was not found in your Steam libraries. Use Browse.\n\nSteam shows the folder under: right-click Rivals 2 > Manage > Browse local files.")
 
     def browse_install(self):
         p = filedialog.askdirectory(title="Rivals 2 folder (the one that contains Rivals2)", initialdir=self.S["install_dir"] or None)
@@ -593,7 +651,7 @@ class App:
         p = p.strip().strip('"')
         if os.path.normcase(os.path.normpath(p or ".")) == os.path.normcase(os.path.normpath(self.S["install_dir"] or ".")): self.v_install.set(self.S["install_dir"]); return
         fixed = L.fix_install(p) if p else ""
-        if p and not fixed: messagebox.showerror(L.APP, "That is not a Rivals 2 folder: it has no Rivals2\\Content inside.\n\n" + p); self.v_install.set(self.S["install_dir"]); return
+        if p and not fixed: box.showerror(L.APP, "That is not a Rivals 2 folder: it has no Rivals2\\Content inside.\n\n" + p); self.v_install.set(self.S["install_dir"]); return
         self.S["install_dir"] = fixed or ""; self.v_install.set(self.S["install_dir"]); L.save_settings(self.S); self.refresh()
 
     def browse_library(self):
@@ -604,16 +662,16 @@ class App:
         p = os.path.normpath(p.strip().strip('"')) if p.strip() else ""
         if os.path.normcase(p) == os.path.normcase(os.path.normpath(self.S["library_dir"]) if self.S["library_dir"] else ""): return
         if p and not os.path.isdir(p):
-            if not messagebox.askyesno(L.APP, "This folder does not exist yet. Create it?\n\n" + p): self.v_lib.set(self.S["library_dir"]); return
+            if not box.askyesno(L.APP, "This folder does not exist yet. Create it?\n\n" + p): self.v_lib.set(self.S["library_dir"]); return
             try: os.makedirs(p)
-            except OSError as e: messagebox.showerror(L.APP, "The folder could not be created:\n\n%s" % e); self.v_lib.set(self.S["library_dir"]); return
+            except OSError as e: box.showerror(L.APP, "The folder could not be created:\n\n%s" % e); self.v_lib.set(self.S["library_dir"]); return
         inst = self.S["install_dir"]
         if p and inst and (os.path.normcase(p) + os.sep).startswith(os.path.normcase(os.path.normpath(inst)) + os.sep + os.path.normcase(os.path.join("Rivals2", "Content")) + os.sep):
-            messagebox.showerror(L.APP, "The library cannot be inside the game's Content folder: the game would load everything in it."); self.v_lib.set(self.S["library_dir"]); return
+            box.showerror(L.APP, "The library cannot be inside the game's Content folder: the game would load everything in it."); self.v_lib.set(self.S["library_dir"]); return
         self.S["library_dir"] = p; self.v_lib.set(p); L.save_settings(self.S); self.refresh()
 
     def open_folder(self, p):
-        if not p or not os.path.isdir(p): messagebox.showinfo(L.APP, "That folder is not set or does not exist yet."); return
+        if not p or not os.path.isdir(p): box.showinfo(L.APP, "That folder is not set or does not exist yet."); return
         try: os.startfile(p)
         except AttributeError:
             import subprocess; subprocess.Popen(["xdg-open", p])
@@ -634,8 +692,8 @@ class App:
         lib = self.S["library_dir"]; self.run(lambda prog: GB.add_mod(lib, info, files, name, prog), lambda res: self.added(res, "Downloaded into the library:"))
 
     def added(self, res, head="Copied into the library:"):
-        added, errors = res; msg = (head + "\n" + "\n".join("    " + a for a in added[:15]) + "\n\nTick its mods and press Apply changes to put them in the game." if added else "Nothing was added.") + ("\n\nSkipped:\n" + "\n".join(errors[:15]) if errors else "")
-        self.refresh(keep=set(self.wanted), then=lambda: (messagebox.showwarning if errors else messagebox.showinfo)(L.APP, msg))
+        added, errors = res; msg = (head + "\n" + "\n".join("    " + a for a in added) + "\n\nTick its mods and press Apply changes to put them in the game." if added else "Nothing was added.") + ("\n\nSkipped:\n" + "\n".join(errors) if errors else "")
+        self.refresh(keep=set(self.wanted), then=lambda: (box.showwarning if errors else box.showinfo)(L.APP, msg))
 
     # ------------------------------------------------------------ updates (see updater.py)
     def check_updates(self, manual=True):
@@ -644,10 +702,10 @@ class App:
         def done(rel):
             self.b_update.state(["!disabled"])
             if isinstance(rel, Exception):
-                if manual: messagebox.showerror(L.APP, str(rel))
+                if manual: box.showerror(L.APP, str(rel))
                 return
             if U.ver_tuple(rel["version"]) <= U.ver_tuple(VERSION):
-                if manual: messagebox.showinfo(L.APP, "You have the newest version (%s)." % VERSION)
+                if manual: box.showinfo(L.APP, "You have the newest version (%s)." % VERSION)
                 return
             if not manual and (self.S.get("skip_update") == rel["version"] or self.add_dialog): return        # the button still offers a skipped version
             if self.update_dialog and self.update_dialog.win.winfo_exists(): self.update_dialog.win.lift(); return
@@ -661,7 +719,7 @@ class App:
 
     def run_update(self, rel):
         """downloads the new exe next to this one, swaps them and starts the new one"""
-        if self.busy: messagebox.showinfo(L.APP, "Wait until the current work has finished, then update."); return
+        if self.busy: box.showinfo(L.APP, "Wait until the current work has finished, then update."); return
         new = sys.executable + ".new"; self.b_update.state(["disabled"])
         def work(prog):
             try: U.download_update(rel, new, lambda f: prog("Downloading version %s" % rel["version"], f)); return None
@@ -673,7 +731,7 @@ class App:
                     err = "The program could not replace its own file (%s).\n\nIf it sits in a protected folder, move it somewhere like the Desktop or Documents and try again." % (e.strerror or e)
             try: os.remove(new)
             except OSError: pass
-            self.b_update.state(["!disabled"]); self.summary(); self.v_step.set("The update was not installed: you still have version %s." % VERSION); messagebox.showerror(L.APP, err)
+            self.b_update.state(["!disabled"]); self.summary(); self.v_step.set("The update was not installed: you still have version %s." % VERSION); box.showerror(L.APP, err)
         self.run(work, done)
 
     def close(self):
@@ -822,11 +880,11 @@ class AddDialog:
         try: mid = self.link_mod()
         except ValueError as e:
             self.show(error=str(e))
-            if not auto: messagebox.showinfo(L.APP, str(e), parent=self.win)
+            if not auto: box.showinfo(L.APP, str(e), parent=self.win)
             return
         if mid is None:
             self.show(error="Paste the link of the mod's page, for example %s" % GB.EXAMPLE if self.v_link.get().strip() else None)
-            if not auto: messagebox.showinfo(L.APP, "Paste the link of the mod's page on GameBanana first (it looks like %s)." % GB.EXAMPLE, parent=self.win); self.e_link.focus_set()
+            if not auto: box.showinfo(L.APP, "Paste the link of the mod's page on GameBanana first (it looks like %s)." % GB.EXAMPLE, parent=self.win); self.e_link.focus_set()
             return
         if self.info and self.info["id"] == mid:
             if self.add_after: self.add_after = False; self.ok()
@@ -844,7 +902,7 @@ class AddDialog:
         go = self.add_after; self.add_after = False
         if isinstance(res, Exception):
             self.show(error=str(res))
-            if go: messagebox.showerror(L.APP, str(res), parent=self.win)
+            if go: box.showerror(L.APP, str(res), parent=self.win)
             return
         self.info = res; self.show(); self.set_name(res["name"])
         if go and sum(f["usable"] for f in res["files"]) == 1: self.ok()     # several files: the user picks first
@@ -885,9 +943,9 @@ class AddDialog:
         k = self.v_kind.get(); lib = self.app.S["library_dir"]
         if k == "gamebanana": self.ok_gamebanana(); return
         if not self.paths:
-            messagebox.showinfo(L.APP, {"paks": "Press Browse and choose the pak files first.", "folder": "Choose a folder or a compressed file first.", "music": "Choose the music build's folder or compressed file first."}[k], parent=self.win); return
+            box.showinfo(L.APP, {"paks": "Press Browse and choose the pak files first.", "folder": "Choose a folder or a compressed file first.", "music": "Choose the music build's folder or compressed file first."}[k], parent=self.win); return
         if k != "paks" and os.path.isfile(self.paths[0]) and not self.paths[0].lower().endswith(L.ARCHIVES):
-            messagebox.showinfo(L.APP, "That is not a .zip, .7z or .rar file." + (" Single pak files are added with \"Pak files\"." if k == "folder" else ""), parent=self.win); return
+            box.showinfo(L.APP, "That is not a .zip, .7z or .rar file." + (" Single pak files are added with \"Pak files\"." if k == "folder" else ""), parent=self.win); return
         name = None
         if k == "music":
             name = self.checked_name()
@@ -897,19 +955,19 @@ class AddDialog:
     def checked_name(self):
         """the name typed for the library folder, or None (after telling the user) when it is empty or taken"""
         name = L.clean_name(self.v_name.get()); what = "music build" if self.v_kind.get() == "music" else "mod"
-        if not name: messagebox.showinfo(L.APP, "Give the %s a name: it becomes its folder in the library." % what, parent=self.win); self.e_name.focus_set(); return None
+        if not name: box.showinfo(L.APP, "Give the %s a name: it becomes its folder in the library." % what, parent=self.win); self.e_name.focus_set(); return None
         if os.path.exists(os.path.join(self.app.S["library_dir"], name)):
-            messagebox.showinfo(L.APP, 'The library already has a folder named "%s". Choose another name.' % name, parent=self.win); self.e_name.focus_set(); return None
+            box.showinfo(L.APP, 'The library already has a folder named "%s". Choose another name.' % name, parent=self.win); self.e_name.focus_set(); return None
         return name
 
     def ok_gamebanana(self):
         try: mid = self.link_mod()
-        except ValueError as e: messagebox.showinfo(L.APP, str(e), parent=self.win); return
+        except ValueError as e: box.showinfo(L.APP, str(e), parent=self.win); return
         if mid is None or not self.info or self.info["id"] != mid:      # not looked up yet: look up, then carry on (unless there is a choice to make)
             if mid is not None: self.add_after = True
             self.look_up(); return
         files = [x for x in self.info["files"] if x["usable"] and self.v_files.get(x["id"]) and self.v_files[x["id"]].get()]
-        if not files: messagebox.showinfo(L.APP, "Tick the files to download first.", parent=self.win); return
+        if not files: box.showinfo(L.APP, "Tick the files to download first.", parent=self.win); return
         name = self.checked_name()
         if not name: return
         info = self.info; self.close(); self.app.add_gamebanana(info, files, name)
@@ -928,7 +986,7 @@ def main():
     try: root.iconbitmap(default=os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "icon.ico"))
     except Exception: pass
     root.app = App(root)
-    if "--shot" in sys.argv:                 # picture of the window for the README / tests:  --shot out.png [--tab 1] [--theme dark] [--add paks|folder|music|gamebanana [--link <mod link>]] [--delete] [--update]
+    if "--shot" in sys.argv:                 # picture of the window for the README / tests:  --shot out.png [--tab 1] [--theme dark] [--add paks|folder|music|gamebanana [--link <mod link>]] [--delete] [--update] [--alert <lines>]
         from PIL import ImageGrab
         def shot():
             if "--theme" in sys.argv: root.app.theme = sys.argv[sys.argv.index("--theme") + 1]; root.app.v_dark.set(root.app.theme == "dark"); root.app.apply_theme()      # not saved
@@ -945,6 +1003,9 @@ def main():
                 d = root.app.open_add(); d.win.update(); d.v_kind.set(sys.argv[sys.argv.index("--add") + 1]); d.kind_changed(); d.win.attributes("-topmost", True); d.win.update()
                 if "--link" in sys.argv: d.v_link.set(sys.argv[sys.argv.index("--link") + 1]); d.look_up(); root.after(1800, lambda: (d.win.update(), d.win.attributes("-topmost", True)))
             root.after(4000 if "--link" in sys.argv else 400, grab)
+            if "--alert" in sys.argv:
+                n = int(sys.argv[sys.argv.index("--alert") + 1]); root.after(100, lambda: box.win.attributes("-topmost", True))
+                box.askyesno(L.APP, "Install %d mods:\n%s\n\nContinue?" % (n, "\n".join("    Example mod %d" % i for i in range(1, n + 1))))
         def grab():
             x, y = root.winfo_rootx(), root.winfo_rooty(); ImageGrab.grab((x, y, x + root.winfo_width(), y + root.winfo_height())).save(sys.argv[sys.argv.index("--shot") + 1]); root.destroy()
         root.after(2500, shot)

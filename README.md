@@ -133,7 +133,8 @@ pre-release), the release needs an `.exe` attached, and the repository has to be
 | `build_exe.py` | builds `dist/Rivals 2 Mod Manager.exe` (PyInstaller) |
 | `make_logo.py` | makes `logo.png` (top of the window) and `icon.ico` from a logo picture (needs Pillow) |
 
-The **Dark mode** box at the top right switches the look; the first start follows the Windows light / dark setting.
+The **Dark mode** box at the bottom left (before the version) switches the look; the first start follows the Windows light / dark setting.
+The program's message windows (the list of changes before **Apply changes**, conflicts, what was added or deleted) list every mod: a long list scrolls, and the window can be dragged larger.
 
 Settings (`settings.json`, `cache.json`) are kept beside the script when run from source and in `%APPDATA%/Rivals 2 Mod Manager` by the exe.
 
