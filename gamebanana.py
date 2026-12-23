@@ -12,6 +12,11 @@ AGENT = "rivals-2-mod-manager"                   # a plain client name: no conta
 SHORTCUT = "GameBanana page.url"                 # put in each downloaded mod's folder: opens the mod's page, and records where it came from
 USABLE = L.ARCHIVES + (".pak",)
 EXAMPLE = SITE + "752912"
+CANCELLED = "The download was cancelled."
+
+class Cancelled(RuntimeError):
+    """the user stopped a download"""
+    def __init__(self): super().__init__(CANCELLED)
 
 def _ours(url):
     """True for an https address on gamebanana.com or one of its sub-domains (files.gamebanana.com)"""
@@ -112,14 +117,16 @@ def write_shortcut(folder, info, files):
             info["url"], info["id"], info["name"].replace("\n", " "), info.get("version", ""), ",".join(str(x["id"]) for x in files)))
 
 # ---------------------------------------------------------------- downloading and adding
-def download(f, dest, progress=lambda frac: None):
-    """downloads one file of a mod to dest and checks its size and MD5 against what GameBanana lists. A bad download is deleted and raises RuntimeError"""
+def download(f, dest, progress=lambda frac: None, stop=lambda: False):
+    """downloads one file of a mod to dest and checks its size and MD5 against what GameBanana lists. A bad download is deleted and raises RuntimeError.
+       stop() is asked between pieces: True ends the download with Cancelled"""
     h = hashlib.md5(); n = 0
     try:
         with _open(f["url"]) as r, open(dest, "wb") as out:
             total = f.get("size") or int(r.headers.get("Content-Length") or 0)
             while True:
-                b = r.read(1 << 18)
+                if stop(): raise Cancelled()
+                b = r.read(1 << 16)
                 if not b: break
                 out.write(b); h.update(b); n += len(b); progress(min(1.0, n / total) if total else 0.0)
         if f.get("size") and n != f["size"]: raise RuntimeError("the download is incomplete (%d of %d bytes)" % (n, f["size"]))
@@ -135,10 +142,11 @@ def _has_mod(folder):
     """does an unpacked download hold a mod file (.pak, or a sound bank: new sounds for one of the game's banks)?"""
     return any(f.lower().endswith((".pak", ".bank")) for _, _, fs in os.walk(folder) for f in fs)
 
-def add_mod(lib, info, files, name, progress=None):
+def add_mod(lib, info, files, name, progress=None, stop=None):
     """downloads the chosen files of a mod looked up with look_up and puts them in <library>/<name>: one file is unpacked straight into that folder,
-       several each into a sub-folder named after the file. A file with no .pak or .bank in it is left out.  -> ([name] or [], [error texts]) like modlib.add_to_library"""
-    name = L.clean_name(name or ""); prog = progress or (lambda t, f: None)
+       several each into a sub-folder named after the file. A file with no .pak or .bank in it is left out.  -> ([name] or [], [error texts]) like modlib.add_to_library.
+       progress(text, fraction) reports each step; stop() returning True cancels: nothing is added and the result is ([], [CANCELLED])"""
+    name = L.clean_name(name or ""); prog = progress or (lambda t, f: None); stop = stop or (lambda: False)
     if not name: return [], ["Give the mod a name: it becomes its folder in the library."]
     dest = os.path.join(lib, name)
     if os.path.exists(dest): return [], ['The library already has a folder named "%s". Choose another name.' % name]
@@ -148,19 +156,26 @@ def add_mod(lib, info, files, name, progress=None):
     try:
         for i, f in enumerate(files):
             share = 1.0 / len(files); start = i * share; shown = f["name"] or "file %d" % f["id"]
+            which = "File %d of %d: " % (i + 1, len(files)) if len(files) > 1 else ""
+            if stop(): return [], [CANCELLED]
             if not f.get("usable"): errors.append("%s: %s" % (shown, f.get("why") or "cannot be added")); continue
             got = os.path.join(tmp, "%d-%s" % (i, L.clean_name(shown) or "download")); out = os.path.join(tmp, "%d" % i); os.makedirs(out)
             try:
-                download(f, got, lambda frac: prog("Downloading %s (%s)" % (shown, _mb(f["size"])), start + share * 0.8 * frac))
-                prog("Unpacking " + shown, start + share * 0.85)
+                prog("%sConnecting to GameBanana for %s" % (which, shown), start)
+                download(f, got, lambda frac: prog("%sDownloading %s (%s of %s)" % (which, shown, _mb(int(frac * f["size"])), _mb(f["size"])) if f["size"]
+                                                   else "%sDownloading %s" % (which, shown), start + share * 0.9 * frac), stop)
+                prog("%sUnpacking %s" % (which, shown), start + share * 0.92)
                 if shown.lower().endswith(".pak"): os.replace(got, os.path.join(out, shown))
                 else: L._unpack(got, out)
+            except Cancelled: return [], [CANCELLED]
             except (RuntimeError, OSError, ValueError, zipfile.BadZipFile) as e:
                 errors.append("%s: %s" % (shown, e)); continue
             out = L.only_folder(out)
             if not _has_mod(out): errors.append("%s: holds no .pak or .bank file, so it is not a mod the manager can install" % shown); continue
             done.append((f, out))
         if not done: return [], errors
+        if stop(): return [], [CANCELLED]
+        prog("Putting the mod in the library", 0.97)
         try:
             if len(done) == 1: shutil.move(done[0][1], dest)
             else:

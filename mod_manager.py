@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, simpledialog, font as tkfont
 import modlib as L, updater as U, gamebanana as GB
 
-VERSION = "1.0.0"                         # raise this before every release; the release's tag on GitHub must be the same number (v1.0.0)
+VERSION = "1.1.0"                         # raise this before every release; the release's tag on GitHub must be the same number (v1.0.0)
 TITLE = "Rivals 2 Mod Manager Powered by Watherum"
 NO_PRESET = "(no preset)"
 HELP = """Getting started
@@ -121,7 +121,7 @@ class App:
         if not self.S["library_dir"]:                       # first start: a library folder next to the program, made right away
             try: os.makedirs(L.default_library(), exist_ok=True); self.S["library_dir"] = L.default_library(); L.save_settings(self.S)
             except OSError: pass                            # e.g. the exe lies in a protected folder: the user picks one
-        self.mods = []; self.state = None; self.wanted = set(); self.busy = False; self.q = queue.Queue(); self.add_dialog = None; self.del_mode = False; self.marked = set(); self.update_dialog = None
+        self.mods = []; self.state = None; self.wanted = set(); self.busy = False; self.q = queue.Queue(); self.add_dialog = None; self.del_mode = False; self.marked = set(); self.update_dialog = None; self.progress = None
         self.opened = set(); self.filtered = False          # folders of the library list the user opened (all start closed); filtered = the list was last filled for a search
         root.title(TITLE); root.geometry("1180x720"); root.minsize(900, 520)
         self.theme = self.S.get("theme") if self.S.get("theme") in THEMES else system_theme()
@@ -260,10 +260,13 @@ class App:
         while True:
             try: m = self.q.get_nowait()
             except queue.Empty: return
-            if m[0] == "p": self.v_step.set(m[1]); self.bar["value"] = m[2]
+            if m[0] == "p":
+                self.v_step.set(m[1]); self.bar["value"] = m[2]
+                if self.progress: self.progress.set(m[1], m[2])
             elif m[0] == "c": m[1](m[2])
             else:
                 self.busy = False; self.v_step.set(""); self.bar["value"] = 0
+                if self.progress: self.progress.close()
                 if isinstance(m[2], Exception): box.showerror(L.APP, "Something went wrong:\n\n%s" % m[2]); self.summary()
                 else: m[1](m[2])
 
@@ -689,7 +692,13 @@ class App:
 
     def add_gamebanana(self, info, files, name):
         """downloads the chosen files of a GameBanana mod (looked up by AddDialog) into the library folder <name>"""
-        lib = self.S["library_dir"]; self.run(lambda prog: GB.add_mod(lib, info, files, name, prog), lambda res: self.added(res, "Downloaded into the library:"))
+        if self.busy: return
+        lib = self.S["library_dir"]; stop = threading.Event()
+        def done(res):
+            if stop.is_set() and not res[0]: self.summary(); self.v_step.set("The download was cancelled: nothing was added to the library."); return
+            self.added(res, "Downloaded into the library:")
+        self.progress = ProgressDialog(self, "Downloading from GameBanana", info["name"], "Connecting to GameBanana...", stop.set)      # closed by _drain when the work ends
+        self.run(lambda prog: GB.add_mod(lib, info, files, name, prog, stop.is_set), done)
 
     def added(self, res, head="Copied into the library:"):
         added, errors = res; msg = (head + "\n" + "\n".join("    " + a for a in added) + "\n\nTick its mods and press Apply changes to put them in the game." if added else "Nothing was added.") + ("\n\nSkipped:\n" + "\n".join(errors) if errors else "")
@@ -773,6 +782,43 @@ class UpdateDialog:
         try: self.win.grab_release()
         except tk.TclError: pass
         self.win.destroy(); self.app.update_dialog = None; self.app.update_answer(self.rel, answer)
+
+class ProgressDialog:
+    """small window over the main one while a download runs: what is being done, a bar, the percentage and Cancel. App._drain feeds it (set) and closes it"""
+    def __init__(self, app, title, head, text, cancel):
+        self.app = app; self.cancel = cancel; self.stopping = False; self.moving = True
+        w = self.win = tk.Toplevel(app.root); w.title(title); w.transient(app.root); w.resizable(False, False)
+        f = ttk.Frame(w, padding=16); f.pack(fill="both", expand=True)
+        ttk.Label(f, text=head, font=("Segoe UI", 10, "bold"), wraplength=460, justify="left").pack(anchor="w")
+        self.v_text = tk.StringVar(value=text); ttk.Label(f, textvariable=self.v_text, wraplength=460, justify="left").pack(anchor="w", pady=(8, 6))
+        self.bar = ttk.Progressbar(f, length=460, maximum=1.0, mode="indeterminate"); self.bar.pack(fill="x"); self.bar.start(15)        # moves by itself until the first bytes arrive
+        b = ttk.Frame(f); b.pack(fill="x", pady=(10, 0))
+        self.v_pct = tk.StringVar(); ttk.Label(b, textvariable=self.v_pct, style="Dim.TLabel").pack(side="left")
+        self.b_cancel = ttk.Button(b, text="Cancel", command=self.stop); self.b_cancel.pack(side="right")
+        w.bind("<Escape>", lambda _: self.stop()); w.protocol("WM_DELETE_WINDOW", self.stop)
+        w.configure(bg=THEMES[app.theme]["bg"]); dark_title_bar(w, app.theme == "dark"); w.update_idletasks()
+        x = app.root.winfo_rootx() + (app.root.winfo_width() - w.winfo_reqwidth()) // 2; y = app.root.winfo_rooty() + (app.root.winfo_height() - w.winfo_reqheight()) // 3
+        w.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        try: w.grab_set()                    # modal: the main window waits
+        except tk.TclError: pass
+        w.focus_set()
+
+    def set(self, text, frac):
+        if self.stopping: return
+        self.v_text.set(text)
+        if frac > 0 and self.moving: self.moving = False; self.bar.stop(); self.bar.configure(mode="determinate")
+        if not self.moving: self.bar["value"] = frac; self.v_pct.set("%d%%" % round(frac * 100))
+
+    def stop(self):
+        """Cancel, Esc or the window's X: asks the work to stop. The window stays until the work has ended (see close)"""
+        if self.stopping: return
+        self.stopping = True; self.b_cancel.state(["disabled"]); self.v_text.set("Cancelling..."); self.v_pct.set(""); self.cancel()
+
+    def close(self):
+        self.app.progress = None
+        try: self.bar.stop(); self.win.grab_release()
+        except tk.TclError: pass
+        self.win.destroy()
 
 class AddDialog:
     """'Add mods' window: choose what is being added (pak files / a folder of mods / a music build / a mod on GameBanana), pick it, and it is copied into the library"""
@@ -911,7 +957,9 @@ class AddDialog:
         """fills the area under the link: what GameBanana says about the mod, with a tick box per file"""
         for c in self.gb.winfo_children(): c.destroy()
         self.v_files = {}; self.canvas = None; g = self.gb; wrap = 600; self.win.unbind("<MouseWheel>")
-        if busy: ttk.Label(g, text="Looking the mod up on GameBanana...", style="Dim.TLabel").grid(sticky="w"); return
+        if busy:
+            ttk.Label(g, text="Looking the mod up on GameBanana...", style="Dim.TLabel").grid(sticky="w")
+            pb = ttk.Progressbar(g, length=wrap, mode="indeterminate"); pb.grid(sticky="ew", pady=(6, 0)); pb.start(15); return
         if error: ttk.Label(g, text=error, style="Bad.TLabel", wraplength=wrap, justify="left").grid(sticky="w"); return
         i = self.info
         if not i: return
